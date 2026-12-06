@@ -171,6 +171,73 @@ impl Engine {
         let restore_cost=restore_ms.unwrap_or(rebuild_cost);
         expected_future_uses*(rebuild_cost-restore_cost)>create_ms
     }
+    // The largest charged-byte subtree among everything resident -- under
+    // SIZE's own eviction rule (score = -bytes, biggest evicted first) this
+    // is exactly the next eviction target. 0 when nothing is resident.
+    fn size_frontier(&self)->u64 {
+        let mut max_charged=0u64;
+        for g in self.graphs.values() {
+            let mut paths=vec![];collect(&g.root,&mut vec![],&mut paths);
+            for p in paths {
+                let mut node=&g.root;for key in &p {node=&node.children[key];}
+                let (_,_,graph_bytes,ids,_)=stats(node);
+                let charged=graph_bytes+ids.iter().filter(|id|self.restore_ms.contains_key(*id)).count() as u64*8+ids.iter().map(|id|self.snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
+                max_charged=max_charged.max(charged);
+            }
+        }
+        max_charged
+    }
+    // SIZE-only admission gate, mirroring would_admit_cost's shape but
+    // using SIZE's own ranking instead of COST's: under capacity pressure,
+    // reject a candidate whose own bytes would already make it the biggest
+    // thing around -- it would just become the very next eviction target,
+    // so there's no point paying to create it. graph_bytes/metadata for the
+    // hypothetical node itself are approximated as negligible (the same
+    // approximation would_admit_cost already makes for a not-yet-inserted
+    // candidate), so this is driven almost entirely by snapshot_bytes.
+    fn would_admit_size(&self,snapshot_bytes:u64,restore_ms:Option<f64>,capacity:u64,unit:&str)->bool {
+        let has_metadata=restore_ms.is_some();
+        let added=if unit=="entries" {1} else {snapshot_bytes+if has_metadata{8}else{0}};
+        if self.total(unit)+added<=capacity {return true;}
+        let frontier=self.size_frontier();
+        if frontier==0 {return true;}
+        added<frontier
+    }
+    // The weakest *structural* standing among everything resident --
+    // node_count/(depth+1), i.e. TCG's own score formula with the recency
+    // factor stripped out. Recency can't fairly gate a not-yet-existing
+    // candidate: it's always the most recently touched thing that exists at
+    // the moment of creation, so comparing raw recency against older
+    // residents would never reject anything. Structural value (branching
+    // and depth) is the only part that's actually comparable between
+    // something that already exists and something about to be created.
+    fn tcg_structural_frontier(&self)->f64 {
+        let mut min_structural=f64::INFINITY;
+        for g in self.graphs.values() {
+            let mut paths=vec![];collect(&g.root,&mut vec![],&mut paths);
+            for p in paths {
+                let mut node=&g.root;for key in &p {node=&node.children[key];}
+                let (node_count,..)=stats(node);
+                min_structural=min_structural.min(node_count as f64/(p.len() as f64+1.0));
+            }
+        }
+        if min_structural.is_finite() {min_structural} else {f64::NEG_INFINITY}
+    }
+    // TCG-only admission gate: under capacity pressure, reject a candidate
+    // whose structural value -- 1/(depth+1), since a brand-new leaf has no
+    // descendants yet (node_count=1) -- is weaker than the worst structural
+    // standing among residents. A deep, isolated new leaf loses this
+    // comparison; a shallow one (likely to gain siblings/descendants later)
+    // wins it.
+    fn would_admit_tcg(&self,p:&[String],snapshot_bytes:u64,restore_ms:Option<f64>,capacity:u64,unit:&str)->bool {
+        let has_metadata=restore_ms.is_some();
+        let added=if unit=="entries" {1} else {snapshot_bytes+if has_metadata{8}else{0}};
+        if self.total(unit)+added<=capacity {return true;}
+        let frontier=self.tcg_structural_frontier();
+        if frontier==f64::NEG_INFINITY {return true;}
+        let structural_new=1.0/(p.len() as f64+1.0);
+        structural_new>frontier
+    }
     fn evict(&mut self, capacity:u64,unit:&str,policy:&str)->Value {
         assert!(["LRU","LFU","COST","SIZE","DENSITY","PROBATION","EXACT","SKETCH","TCG"].contains(&policy),"unknown policy");
         let mut nodes=0;let mut bytes=0;let mut subtrees=0;let mut marked=0;let mut deleted=0;
@@ -273,6 +340,21 @@ impl Engine {
                 let create_ms=v["create_ms"].as_f64().unwrap_or(0.0);
                 let restore_ms=v["restore_ms"].as_f64();
                 json!({"admit":self.would_admit_baseline(&task,&p,runtime_ms,create_ms,restore_ms)})
+            },
+            "would_admit_size"=>{
+                let snapshot_bytes=v["snapshot_bytes"].as_u64().unwrap_or(0);
+                let restore_ms=v["restore_ms"].as_f64();
+                let capacity=v["capacity"].as_u64().unwrap_or(u64::MAX);
+                let unit=v["unit"].as_str().unwrap_or("bytes");
+                json!({"admit":self.would_admit_size(snapshot_bytes,restore_ms,capacity,unit)})
+            },
+            "would_admit_tcg"=>{
+                let p=path(&v);
+                let snapshot_bytes=v["snapshot_bytes"].as_u64().unwrap_or(0);
+                let restore_ms=v["restore_ms"].as_f64();
+                let capacity=v["capacity"].as_u64().unwrap_or(u64::MAX);
+                let unit=v["unit"].as_str().unwrap_or("bytes");
+                json!({"admit":self.would_admit_tcg(&p,snapshot_bytes,restore_ms,capacity,unit)})
             },
             "fork"=>{let g=self.graphs.entry(task).or_default();json!({"ema_ms":g.record_fork_cost(v["ms"].as_u64().unwrap().max(1) as u32)})},
             "evict"=>self.evict(v["capacity"].as_u64().unwrap(),v["unit"].as_str().unwrap(),v["policy"].as_str().unwrap()),
@@ -440,6 +522,48 @@ fn main(){
         for _ in 0..1000 {e.observe("t",&["a".into()]);}
         let r=e.command(json!({"op":"would_admit_baseline","task":"t","path":["a"],"runtime_ms":1000,"create_ms":1.0,"restore_ms":null}));
         assert_eq!(r["admit"],false);
+    }
+    #[test] fn would_admit_size_always_admits_when_there_is_room(){
+        let mut e=Engine::default();
+        let r=e.command(json!({"op":"would_admit_size","snapshot_bytes":1_000_000,"restore_ms":null,"capacity":1_000_000_000u64,"unit":"bytes"}));
+        assert_eq!(r["admit"],true);
+    }
+    #[test] fn would_admit_size_rejects_a_candidate_bigger_than_the_largest_resident(){
+        let mut e=Engine::default();
+        // Resident "a" holds a 1000-byte snapshot -- the largest (and only)
+        // thing around, so it's the next eviction target under SIZE's own
+        // rule (biggest charged subtree evicted first).
+        e.command(json!({"op":"insert","task":"t","path":["a"],"value":"v","runtime_ms":1,"sandbox_id":"a","snapshot_bytes":1000}));
+        let capacity=e.total("bytes");
+        // Bigger than "a": would just become the new next-eviction-target.
+        let r=e.command(json!({"op":"would_admit_size","snapshot_bytes":2000,"restore_ms":null,"capacity":capacity,"unit":"bytes"}));
+        assert_eq!(r["admit"],false);
+        // Smaller than "a": earns a spot instead of being the obvious next
+        // victim.
+        let r=e.command(json!({"op":"would_admit_size","snapshot_bytes":10,"restore_ms":null,"capacity":capacity,"unit":"bytes"}));
+        assert_eq!(r["admit"],true);
+    }
+    #[test] fn would_admit_tcg_always_admits_when_there_is_room(){
+        let mut e=Engine::default();
+        let r=e.command(json!({"op":"would_admit_tcg","path":["a","b","c"],"snapshot_bytes":1000,"restore_ms":null,"capacity":1_000_000_000u64,"unit":"bytes"}));
+        assert_eq!(r["admit"],true);
+    }
+    #[test] fn would_admit_tcg_rejects_a_deep_candidate_when_the_cache_is_full(){
+        let mut e=Engine::default();
+        // Resident "p/a" sits at depth 2 -- structural value node_count/
+        // (depth+1) = 1/(2+1) = 1/3, the weakest thing resident ("p" itself
+        // scores 2/(1+1)=1.0, so "p/a" sets the frontier).
+        e.command(json!({"op":"insert","task":"t","path":["p"],"value":"v","runtime_ms":1}));
+        e.command(json!({"op":"insert","task":"t","path":["p","a"],"value":"v","runtime_ms":1,"sandbox_id":"a","snapshot_bytes":100}));
+        let capacity=e.total("bytes");
+        // A deep brand-new candidate (depth 4, structural value 1/5=0.2)
+        // loses to the resident frontier of 1/3.
+        let r=e.command(json!({"op":"would_admit_tcg","path":["w","x","y","z"],"snapshot_bytes":10,"restore_ms":null,"capacity":capacity,"unit":"bytes"}));
+        assert_eq!(r["admit"],false);
+        // A shallow brand-new candidate (depth 1, structural value 1/2=0.5)
+        // beats the resident frontier of 1/3.
+        let r=e.command(json!({"op":"would_admit_tcg","path":["q"],"snapshot_bytes":10,"restore_ms":null,"capacity":capacity,"unit":"bytes"}));
+        assert_eq!(r["admit"],true);
     }
     #[test] fn cost_still_charges_full_snapshot_bytes_without_a_known_restore_cost(){
         let mut e=Engine::default();
