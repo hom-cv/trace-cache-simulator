@@ -85,7 +85,7 @@ def replay(engine,records,policy,capacity,unit='entries',fork_ms=None,interval_m
     variants=defaultdict(set)
     for r in (records if conflict_records is None else conflict_records):variants[(r['task'],tuple(r['path']))].add(r['call'].fingerprint)
     conflicts={k for k,v in variants.items() if len(v)>1}
-    pending=[];rows=[];counts=Counter({k:0 for k in ('hits','executions','snapshot_creations','snapshot_restores','suffix_replayed_calls','fresh_environments','live_environment_resumes','missing_parent_insertions','orphan_snapshots_discarded','bypassed_insertions','cost_admission_rejections')});groups={};ema={};peak=0
+    pending=[];rows=[];counts=Counter({k:0 for k in ('hits','executions','snapshot_creations','snapshot_restores','suffix_replayed_calls','fresh_environments','live_environment_resumes','missing_parent_insertions','orphan_snapshots_discarded','bypassed_insertions','cost_admission_rejections','baseline_admission_rejections')});groups={};ema={};peak=0
     tick=records[0]['call'].start+int(interval_ms*1e6) if interval_ms else None
     seq=0
 
@@ -126,6 +126,18 @@ def replay(engine,records,policy,capacity,unit='entries',fork_ms=None,interval_m
                     restore_ms=costs['restore_ms'] if costs else None,
                     capacity=capacity,unit=unit)['admit']
                 if not admit:counts['cost_admission_rejections']+=1
+            elif admit and policy in ('LRU','LFU') and costs:
+                # Baseline admission test, ported from the original paper's
+                # stated rule: expected_future_uses * (rebuild_cost -
+                # restore_cost) > creation_cost. Unlike COST's gate above,
+                # this isn't conditioned on current capacity pressure -- it's
+                # a standalone "is creating this snapshot worth it at all"
+                # check. expected_future_uses comes from the engine's
+                # frequency-sketch estimator (the same one SKETCH's own
+                # eviction scoring already relies on).
+                admit=engine.send('would_admit_baseline',task=h['task'],path=h['path'],runtime_ms=int(tool_ms(h)),
+                    create_ms=costs['create_ms'],restore_ms=costs['restore_ms'])['admit']
+                if not admit:counts['baseline_admission_rejections']+=1
             if h.get('mutating',True) and admit:
                 counts['snapshot_creations']+=1
                 if lifecycle_costs:work['snapshot_deletion_ms']+=lifecycle_costs['tasks'][c.task]['snapshot_delete_ms']
@@ -273,7 +285,7 @@ def main():
         detail_capacity=a.detail_capacity,unit=a.unit,interval_ms=a.interval_ms,fork_ms=a.fork_ms,
         policies=list(dict.fromkeys(a.policies)),snapshot_calibration=snapshot_costs,live_profile=live_profile,
         additional_policies={'TCG':'Purely structural score, no hit counts or runtime at all: recent_touch * (whole_subtree_descendant_count + 1) / (path_depth + 1) for each candidate subtree. Descendant count covers the entire subtree (every node beneath the candidate), not just its direct children. Directly implements the original paper eviction heuristic (node depth and number of children) plus subtree recency. Higher score survives longer: bigger, shallower, more-recently-touched subtrees are protected first.', 'DENSITY':'Subtree exact+LPM hits per node (entry budget) or charged byte (byte budget)', 'PROBATION':'Evict subtrees without any exact hits first, then LRU', 'EXACT':'Subtree exact-hit sum, then LRU', 'SKETCH':'Minimum four-row 256-counter uint16 frequency estimate for candidate root; all lookups including misses; fixed FNV seeds; halve counters every 1024 requests; LRU ties. 2048 counter bytes charged to byte budget, not entry budget. No admission filter.'},
-        cost_model="COST retains sum((1+past exact hits)*last observed tool ms)/subtree charged bytes; SIZE evicts largest charged subtree. Snapshot storage uses calibrated archive-byte proxy. Snapshot bytes in COST's charge are additionally discounted by restore_ms/rebuild_ms (root-to-node path tool-ms sum -- what restoring the snapshot actually avoids replaying, not just the subtree below it) when a restore cost is known, capped at no discount -- a snapshot that restores for a fraction of what rebuilding its path would cost is charged only that fraction of its bytes, so cheap-to-restore snapshots survive evictions an equally large but non-discounted answer would not. Unknown restore cost falls back to the full byte charge. COST also gates admission: when the cache is already at or over capacity, a brand-new candidate (no hit history yet) is only created if its own projected score would beat the lowest score currently resident; otherwise it's rejected outright rather than paying full creation cost just to be evicted again almost immediately (see snapshot_admission and the cost_admission_rejections counter). This admission gate applies to COST only -- every other policy admits exactly as it always has.",
+        cost_model="COST retains sum((1+past exact hits)*last observed tool ms)/subtree charged bytes; SIZE evicts largest charged subtree. Snapshot storage uses calibrated archive-byte proxy. Snapshot bytes in COST's charge are additionally discounted by restore_ms/rebuild_ms (root-to-node path tool-ms sum -- what restoring the snapshot actually avoids replaying, not just the subtree below it) when a restore cost is known, capped at no discount -- a snapshot that restores for a fraction of what rebuilding its path would cost is charged only that fraction of its bytes, so cheap-to-restore snapshots survive evictions an equally large but non-discounted answer would not. Unknown restore cost falls back to the full byte charge. COST also gates admission: when the cache is already at or over capacity, a brand-new candidate (no hit history yet) is only created if its own projected score would beat the lowest score currently resident; otherwise it's rejected outright rather than paying full creation cost just to be evicted again almost immediately (see snapshot_admission and the cost_admission_rejections counter). This admission gate applies to COST only -- every other policy admits exactly as it always has. LRU and LFU use a separate admission test, ported directly from the original paper's stated rule: expected_future_uses * (rebuild_cost - restore_cost) > creation_cost, where expected_future_uses comes from the same frequency-sketch estimator SKETCH's own eviction scoring relies on (self.frequency: minimum of four 256-counter rows, all lookups including misses), rebuild_cost is the root-to-candidate replay cost, and restore_cost falls back to rebuild_cost (zero assumed savings, never admitted) when unmeasured. Unlike COST's gate, this one is unconditional on capacity pressure -- it always runs when cost data is available (see baseline_admission_rejections counter). LRU and LFU therefore also pay the SKETCH policy's 2048-byte frequency-counter charge against the byte budget, same as SKETCH itself.",
         cost_reporting='Additive tool + create + restore service work, not elapsed RL speedup. Excludes lookup, deletion, orchestration and live sandbox setup; timestamps remain fixed.',
         read_only_classification=a.read_only,stateless_calls=sum(not r['mutating'] for r in records),
         assumptions=['Actual upstream ToolCallGraph insert/find/accounting/reference/fork-EMA code; custom subtree policy ranking.',
@@ -285,7 +297,7 @@ def main():
           'Restore leases held through recorded miss completion; physical reclamation deferred while referenced.',
           'Graph bytes use upstream Node accounting; calibrated retained/deferred snapshots add an archive-byte storage proxy. Physical image sharing and allocator overhead remain unknown.'],summaries=summaries)
     if live_profile:
-        report['snapshot_admission']="Fixed observed candidate prefixes, no earlier than recorded admission; same eligibility for all policies except COST, which additionally rejects a candidate when the cache is already full and it wouldn't beat the weakest resident subtree's score (see cost_model). Re-creation charged after eviction."
+        report['snapshot_admission']="Fixed observed candidate prefixes, no earlier than recorded admission; same eligibility for all policies except COST (rejects under capacity pressure when a candidate wouldn't beat the weakest resident subtree's score) and LRU/LFU (the original paper's unconditional expected-uses-times-savings-exceeds-creation-cost rule) -- see cost_model. Re-creation charged after eviction."
         report['assumptions']=[
             'Actual pinned upstream graph and reference handling; custom subtree eviction policies listed in this report.',
             'Recorded arrivals/completions fixed; result hits do not advance the live environment; misses restore ancestors or replay missing stateful prefixes.',

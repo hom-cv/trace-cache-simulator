@@ -129,22 +129,47 @@ impl Engine {
     // independent of the eviction-time discount above: that decides what
     // survives once something exists; this decides whether it's worth
     // bringing into existence at all under pressure.
+    // Cost to replay every tool call from the root down to a brand-new
+    // (not-yet-inserted) candidate at path p, were it rebuilt from nothing --
+    // shared by every admission check below so they all agree on what
+    // "rebuild cost" means for something that doesn't exist in the graph yet.
+    fn ancestor_path_runtime(&self,task:&str,p:&[String],runtime_ms:u32)->f64 {
+        let mut path_runtime=0.0;
+        if let Some(g)=self.graphs.get(task) {
+            let mut node=&g.root;path_runtime+=node.runtime as f64;
+            if !p.is_empty() {for key in &p[..p.len()-1] {match node.children.get(key) {Some(n)=>{node=n;path_runtime+=node.runtime as f64;},None=>break}}}
+        }
+        path_runtime+runtime_ms as f64
+    }
     fn would_admit_cost(&self,task:&str,p:&[String],runtime_ms:u32,snapshot_bytes:u64,restore_ms:Option<f64>,capacity:u64,unit:&str)->bool {
         let has_metadata=restore_ms.is_some();
         let added=if unit=="entries" {1} else {snapshot_bytes+if has_metadata{8}else{0}};
         if self.total(unit)+added<=capacity {return true;}
         let frontier=self.cost_frontier();
         if frontier==f64::NEG_INFINITY {return true;}
-        let mut path_runtime=0.0;
-        if let Some(g)=self.graphs.get(task) {
-            let mut node=&g.root;path_runtime+=node.runtime as f64;
-            if !p.is_empty() {for key in &p[..p.len()-1] {match node.children.get(key) {Some(n)=>{node=n;path_runtime+=node.runtime as f64;},None=>break}}}
-        }
-        path_runtime+=runtime_ms as f64;
+        let path_runtime=self.ancestor_path_runtime(task,p,runtime_ms);
         let benefit=runtime_ms as f64; // brand new: (1 + 0 past hits) * runtime
         let discount=match restore_ms {Some(ms) if ms>0.0=>(ms/path_runtime.max(1.0)).min(1.0),_=>1.0};
         let charged=(snapshot_bytes as f64*discount) as u64+if has_metadata{8} else {0};
         benefit/(charged.max(1) as f64)>frontier
+    }
+    // The original paper's stated admission rule, ported for LRU/LFU
+    // baselines: expected_future_uses * (rebuild_cost - restore_cost) >
+    // creation_cost. Unlike would_admit_cost above, this isn't conditioned
+    // on current capacity pressure -- it's a standalone "is creating this
+    // snapshot worth it at all" test, independent of what's resident.
+    // expected_future_uses comes from the same min-of-4 frequency sketch
+    // SKETCH's own eviction scoring already relies on (self.frequency);
+    // rebuild_cost is the root-to-candidate replay cost (ancestor_path_runtime)
+    // this snapshot would let you skip on a future hit. A restore cost that
+    // isn't known yet is treated as equal to rebuild cost (zero assumed
+    // savings), so an unmeasured candidate is never admitted by this rule --
+    // consistent with every other "unknown cost" fallback in this file.
+    fn would_admit_baseline(&self,task:&str,p:&[String],runtime_ms:u32,create_ms:f64,restore_ms:Option<f64>)->bool {
+        let expected_future_uses=self.frequency(task,p) as f64;
+        let rebuild_cost=self.ancestor_path_runtime(task,p,runtime_ms);
+        let restore_cost=restore_ms.unwrap_or(rebuild_cost);
+        expected_future_uses*(rebuild_cost-restore_cost)>create_ms
     }
     fn evict(&mut self, capacity:u64,unit:&str,policy:&str)->Value {
         assert!(["LRU","LFU","COST","SIZE","DENSITY","PROBATION","EXACT","SKETCH","TCG"].contains(&policy),"unknown policy");
@@ -214,7 +239,7 @@ impl Engine {
         let op=v["op"].as_str().unwrap();
         let task=v["task"].as_str().unwrap_or("").to_string();
         match op {
-            "reset"=>{*self=Self::default();self.cost_policy=v["policy"]=="COST";if v["policy"]=="SKETCH" {self.sketch=vec![0;1024];} json!({"ok":true})},
+            "reset"=>{*self=Self::default();self.cost_policy=v["policy"]=="COST";if matches!(v["policy"].as_str(),Some("SKETCH"|"LRU"|"LFU")) {self.sketch=vec![0;1024];} json!({"ok":true})},
             "find"=>{
                 let p=path(&v);self.observe(&task,&p);let g=self.graphs.entry(task.clone()).or_default();
                 let (value,(sp,sid))=g.find(p.clone());
@@ -241,6 +266,13 @@ impl Engine {
                 let capacity=v["capacity"].as_u64().unwrap_or(u64::MAX);
                 let unit=v["unit"].as_str().unwrap_or("bytes");
                 json!({"admit":self.would_admit_cost(&task,&p,runtime_ms,snapshot_bytes,restore_ms,capacity,unit)})
+            },
+            "would_admit_baseline"=>{
+                let p=path(&v);
+                let runtime_ms=v["runtime_ms"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+                let create_ms=v["create_ms"].as_f64().unwrap_or(0.0);
+                let restore_ms=v["restore_ms"].as_f64();
+                json!({"admit":self.would_admit_baseline(&task,&p,runtime_ms,create_ms,restore_ms)})
             },
             "fork"=>{let g=self.graphs.entry(task).or_default();json!({"ema_ms":g.record_fork_cost(v["ms"].as_u64().unwrap().max(1) as u32)})},
             "evict"=>self.evict(v["capacity"].as_u64().unwrap(),v["unit"].as_str().unwrap(),v["policy"].as_str().unwrap()),
@@ -377,6 +409,37 @@ fn main(){
         e.evict(1,"entries","COST");
         assert!(e.graphs["t"].root.children.contains_key("a"));
         assert!(!e.graphs["t"].root.children.contains_key("b"));
+    }
+    #[test] fn would_admit_baseline_rejects_without_any_observed_frequency(){
+        // No sketch enabled (frequency always 0) -- the paper's rule can
+        // never admit without some estimate of expected future uses.
+        let mut e=Engine::default();
+        let r=e.command(json!({"op":"would_admit_baseline","task":"t","path":["a"],"runtime_ms":1000,"create_ms":1.0,"restore_ms":1.0}));
+        assert_eq!(r["admit"],false);
+    }
+    #[test] fn would_admit_baseline_weighs_frequency_against_creation_cost(){
+        let mut e=Engine::default();e.sketch=vec![0;1024];
+        for _ in 0..10 {e.observe("t",&["a".into()]);}
+        // rebuild_cost = 1000ms (no existing ancestors, so just this call's
+        // own runtime); restore_cost = 1ms -> ~999ms saved per future use,
+        // seen (via the sketch) 10 times -> ~9990 easily clears a 100ms
+        // creation cost.
+        let r=e.command(json!({"op":"would_admit_baseline","task":"t","path":["a"],"runtime_ms":1000,"create_ms":100.0,"restore_ms":1.0}));
+        assert_eq!(r["admit"],true);
+        // Same frequency and savings-per-use, but creation itself is far
+        // more expensive than those savings justify.
+        let r=e.command(json!({"op":"would_admit_baseline","task":"t","path":["a"],"runtime_ms":1000,"create_ms":100000.0,"restore_ms":1.0}));
+        assert_eq!(r["admit"],false);
+    }
+    #[test] fn would_admit_baseline_rejects_when_restore_cost_is_unknown(){
+        // Unknown restore cost is treated as no savings at all (restore ==
+        // rebuild), so even a frequently-seen candidate is never admitted --
+        // there's no evidence restoring would ever be cheaper than redoing
+        // the work.
+        let mut e=Engine::default();e.sketch=vec![0;1024];
+        for _ in 0..1000 {e.observe("t",&["a".into()]);}
+        let r=e.command(json!({"op":"would_admit_baseline","task":"t","path":["a"],"runtime_ms":1000,"create_ms":1.0,"restore_ms":null}));
+        assert_eq!(r["admit"],false);
     }
     #[test] fn cost_still_charges_full_snapshot_bytes_without_a_known_restore_cost(){
         let mut e=Engine::default();
