@@ -17,6 +17,7 @@ struct Engine {
     clock: u64,
     snapshot_bytes: BTreeMap<String,u64>,
     restore_ms: BTreeMap<String,f64>,
+    cost_policy: bool,
     sketch: Vec<u16>,
     requests: u64,
 
@@ -213,7 +214,7 @@ impl Engine {
         let op=v["op"].as_str().unwrap();
         let task=v["task"].as_str().unwrap_or("").to_string();
         match op {
-            "reset"=>{*self=Self::default();if v["policy"]=="SKETCH" {self.sketch=vec![0;1024];} json!({"ok":true})},
+            "reset"=>{*self=Self::default();self.cost_policy=v["policy"]=="COST";if v["policy"]=="SKETCH" {self.sketch=vec![0;1024];} json!({"ok":true})},
             "find"=>{
                 let p=path(&v);self.observe(&task,&p);let g=self.graphs.entry(task.clone()).or_default();
                 let (value,(sp,sid))=g.find(p.clone());
@@ -227,7 +228,7 @@ impl Engine {
                 let sid=v["sandbox_id"].as_str().map(str::to_string);
                 let value=v["value"].as_str().map(str::to_string);
                 let result=g.insert(p.clone(),value,sid.clone(),v["runtime_ms"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,None,false);
-                if result.1 {if let Some(id)=sid {if let Some(ms)=v["restore_ms"].as_f64() {assert!(ms.is_finite() && ms>=0.0);self.restore_ms.insert(id.clone(),ms);}self.snapshot_bytes.insert(id,v["snapshot_bytes"].as_u64().unwrap_or(0));}}
+                if result.1 {if let Some(id)=sid {if self.cost_policy {if let Some(ms)=v["restore_ms"].as_f64() {assert!(ms.is_finite() && ms>=0.0);self.restore_ms.insert(id.clone(),ms);}}self.snapshot_bytes.insert(id,v["snapshot_bytes"].as_u64().unwrap_or(0));}}
                 if result.0 {self.touch(&task,&p);}
                 json!({"inserted":result.0,"snapshot_inserted":result.1})
             },
@@ -314,16 +315,22 @@ fn main(){
         assert!(e.graphs["t"].root.children.contains_key("mid"));
         assert!(e.graphs["t"].root.children["mid"].children.contains_key("deep"));
     }
-    #[test] fn tcg_charges_leased_restore_metadata_regardless_of_scoring() {
-        // metadata_bytes()/restore_ms accounting is generic plumbing (shared
-        // with byte-budget charging for any policy), independent of which
-        // formula TCG's score uses -- still exercised here so removing the
-        // old hit-based formula doesn't silently drop this coverage.
+    #[test] fn cost_charges_leased_restore_metadata_only_under_cost_policy() {
+        // restore_ms is only ever read by COST (cost_score/would_admit_cost)
+        // -- recording it under any other policy would charge every policy
+        // 8 extra metadata bytes per resident snapshot for data nothing
+        // reads, silently inflating their peak_resident_size versus a prior
+        // run. Gated the same way main once gated it to TCG alone (a stale
+        // leftover from before TCG's formula was rewritten to not use
+        // restore_ms at all), just naming the policy that actually needs it.
         let mut e=Engine::default();e.command(json!({"op":"reset","policy":"TCG"}));
+        e.command(json!({"op":"insert","task":"t","path":["a"],"value":"v","runtime_ms":1000,"sandbox_id":"a","snapshot_bytes":100,"restore_ms":1.0}));
+        assert_eq!(e.metadata_bytes(),0);assert!(e.restore_ms.is_empty());
+        let mut e=Engine::default();e.command(json!({"op":"reset","policy":"COST"}));
         e.command(json!({"op":"insert","task":"t","path":["a"],"value":"v","runtime_ms":1000,"sandbox_id":"a","snapshot_bytes":100,"restore_ms":1.0}));
         assert_eq!(e.metadata_bytes(),8);
         e.command(json!({"op":"find","task":"t","path":["a","missing"]}));
-        e.evict(0,"bytes","TCG");assert_eq!(e.total("bytes"),108);
+        e.evict(0,"bytes","COST");assert_eq!(e.total("bytes"),108);
         e.command(json!({"op":"unref","task":"t","sandbox_id":"a"}));
         assert_eq!(e.total("bytes"),0);assert!(e.restore_ms.is_empty());
     }
@@ -356,7 +363,7 @@ fn main(){
         e.evict(1,"entries","COST");assert!(e.graphs["t"].root.children.contains_key("b"));
     }
     #[test] fn cost_protects_a_snapshot_that_restores_far_cheaper_than_rebuilding(){
-        let mut e=Engine::default();
+        let mut e=Engine::default();e.command(json!({"op":"reset","policy":"COST"}));
         // "a": identical benefit to "b" (1000ms runtime, no hits), but its
         // snapshot is huge (1,000,000 bytes) and restores 1000x cheaper than
         // rebuilding the subtree would cost (1ms vs 1000ms) -- the discount
@@ -383,7 +390,7 @@ fn main(){
         assert!(e.graphs["t"].root.children.contains_key("b"));
     }
     #[test] fn cost_discounts_against_the_whole_root_to_node_path_not_just_the_subtree_below(){
-        let mut e=Engine::default();
+        let mut e=Engine::default();e.command(json!({"op":"reset","policy":"COST"}));
         // "a" is an expensive ancestor (100,000ms) with no snapshot of its
         // own.
         value_insert(&mut e,"a","v",100000,None,0);
