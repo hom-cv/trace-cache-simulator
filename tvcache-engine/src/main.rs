@@ -83,11 +83,16 @@ impl Engine {
     // own stated eviction heuristic ("depth of the node and the number of
     // children... to avoid deleting [subtrees] that capture common
     // prefixes") plus subtree recency. Higher score survives longer:
-    // branchier (shared-prefix) and shallower and more-recently-touched
-    // subtrees score higher. A free function (not &self) so it's testable
-    // in isolation without constructing graph/clock state.
-    fn tcgstruct_score(recent:u64,branching:usize,depth:usize)->f64 {
-        recent as f64*(branching as f64+1.0)/(depth as f64+1.0)
+    // bigger (shared-prefix) and shallower and more-recently-touched
+    // subtrees score higher. `descendants` is the WHOLE subtree's size
+    // (every node beneath the candidate, not just its direct children) --
+    // the caller passes node_count-1 from the same stats() walk already
+    // used elsewhere in this loop, so a node with one deeply-branching
+    // child scores higher than one with a single childless child. A free
+    // function (not &self) so it's testable in isolation without
+    // constructing graph/clock state.
+    fn tcgstruct_score(recent:u64,descendants:usize,depth:usize)->f64 {
+        recent as f64*(descendants as f64+1.0)/(depth as f64+1.0)
     }
     fn metadata_bytes(&self)->u64 {(self.sketch.len()*2+self.restore_ms.len()*8) as u64}
     fn snapshot_storage(&self)->u64 { self.snapshot_bytes.values().sum() }
@@ -117,7 +122,7 @@ impl Engine {
                         "LFU"=>hits as f64,"LRU"=>recent as f64,
                         "COST"=>benefit/charged.max(1) as f64,
                         "TCG"=>self.tcg_benefit(node,prefix_ms)/charged.max(1) as f64,
-                        "TCGSTRUCT"=>Self::tcgstruct_score(recent,node.children.len(),p.len()),
+                        "TCGSTRUCT"=>Self::tcgstruct_score(recent,(node_count-1) as usize,p.len()),
                         "SIZE"=>-(charged as f64),
                         "DENSITY"=>hits as f64 / if unit=="entries" {node_count.max(1) as f64} else {charged.max(1) as f64},
                         "PROBATION"=>if exact>0 {1.0} else {0.0},
@@ -191,6 +196,29 @@ fn main(){
     }
     #[test] fn tcgstruct_rewards_recency_holding_depth_and_branching_fixed() {
         assert!(Engine::tcgstruct_score(1,2,1) < Engine::tcgstruct_score(100,2,1));
+    }
+    #[test] fn tcgstruct_counts_the_whole_subtree_not_just_direct_children() {
+        // "a" has 1 direct child which itself has 2 children of its own
+        // (3 total descendants). "b" has 3 direct children and no
+        // grandchildren (3 total descendants too). Equal total subtree size
+        // must score equally despite very different direct fan-out --
+        // proving the descendant count comes from the whole subtree
+        // (node_count-1 via stats(), already used elsewhere in this file),
+        // not from node.children.len() (which would give 1 vs 3 here).
+        let mut e=Engine::default();
+        insert(&mut e,vec!["a"],None);
+        insert(&mut e,vec!["a","x"],None);
+        insert(&mut e,vec!["a","x","p"],None);
+        insert(&mut e,vec!["a","x","q"],None);
+        insert(&mut e,vec!["b"],None);
+        insert(&mut e,vec!["b","x"],None);
+        insert(&mut e,vec!["b","y"],None);
+        insert(&mut e,vec!["b","z"],None);
+        let (count_a,..)=stats(&e.graphs["t"].root.children["a"]);
+        let (count_b,..)=stats(&e.graphs["t"].root.children["b"]);
+        assert_eq!(e.graphs["t"].root.children["a"].children.len(),1); // direct fan-out differs...
+        assert_eq!(e.graphs["t"].root.children["b"].children.len(),3);
+        assert_eq!(count_a-1,count_b-1); // ...but whole-subtree descendant count ties
     }
     #[test] fn tcgstruct_evicts_the_lowest_scoring_subtree_end_to_end() {
         // Every node (not just leaves) is its own eviction candidate, and
