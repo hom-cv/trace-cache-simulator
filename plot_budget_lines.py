@@ -7,7 +7,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 p=argparse.ArgumentParser();p.add_argument('directory',type=Path);d=p.parse_args().directory
 r=json.loads((d/'comparison.json').read_text());ps=r['policies'];caps=sorted({s['capacity'] for s in r['summaries'] if s['capacity']>=2**27});x=np.array(caps)/2**30
-names={'LRU':'LRU','LFU':'LFU','COST':'Cost-aware','SIZE':'Size-aware','TCG':'TCG-aware (hit-based, legacy)','TCGSTRUCT':'TCG-aware'};colors={'LRU':'#2474b5','LFU':'#e7902a','COST':'#28844b','SIZE':'#9662b0','TCG':'#c64141','TCGSTRUCT':'#2a2a2a'};styles=['-','--',':','-.','--','-.'];markers=['o','s','D','^','P','X']
+names={'LRU':'LRU','LFU':'LFU','COST':'Cost-aware','SIZE':'Size-aware','TCG':'TCG-aware'};colors={'LRU':'#2474b5','LFU':'#e7902a','COST':'#28844b','SIZE':'#9662b0','TCG':'#2a2a2a'};styles=['-','--',':','-.','--'];markers=['o','s','D','^','X']
 def row(p,c):return next(s for s in r['summaries'] if s['policy']==p and s['capacity']==c)
 life=r.get('lifecycle_calibration')
 work_field='modeled_work_excluding_removal_ms' if life else 'modeled_service_work_ms'

@@ -62,36 +62,23 @@ impl Engine {
     }
 
     fn touch(&mut self,task:&str,p:&[String]) {self.clock+=1;self.touched.insert((task.to_string(),p.to_vec()),self.clock);}
-    // Heuristic retained utility: exact results plus prefix reconstruction
-    // avoided by reusable snapshots. LPM counters are historical lookup events,
-    // not necessarily actual restores. Restore costs are calibrated inputs.
-    fn tcg_benefit(&self,node:&Node,prefix_ms:f64)->f64 {
-        let prefix_ms=prefix_ms+node.runtime as f64;
-        let mut benefit=(1.0+node.number_of_cache_hits as f64)*node.runtime as f64;
-        if let Some(id)=&node.sandbox_id {
-            if let Some(restore)=self.restore_ms.get(id) {
-                benefit+=(1.0+node.number_of_lpm_hits as f64)*(prefix_ms-restore).max(0.0);
-            }
-        }
-        let mut keys:Vec<_>=node.children.keys().collect();keys.sort();
-        for key in keys {benefit+=self.tcg_benefit(&node.children[key],prefix_ms);}
-        benefit
-    }
-    // Purely structural score: no hit counts or runtime, unlike every other
-    // policy here (TCG included -- it sums (1+hits)*runtime, which is why it
-    // ties COST on this dataset). Directly implements the original paper's
-    // own stated eviction heuristic ("depth of the node and the number of
-    // children... to avoid deleting [subtrees] that capture common
-    // prefixes") plus subtree recency. Higher score survives longer:
-    // bigger (shared-prefix) and shallower and more-recently-touched
-    // subtrees score higher. `descendants` is the WHOLE subtree's size
-    // (every node beneath the candidate, not just its direct children) --
-    // the caller passes node_count-1 from the same stats() walk already
-    // used elsewhere in this loop, so a node with one deeply-branching
-    // child scores higher than one with a single childless child. A free
-    // function (not &self) so it's testable in isolation without
+    // Purely structural score: no hit counts or runtime at all. Directly
+    // implements the original paper's own stated eviction heuristic
+    // ("depth of the node and the number of children... to avoid deleting
+    // [subtrees] that capture common prefixes") plus subtree recency.
+    // Replaces an earlier TCG formula that summed (1+hits)*runtime across
+    // the subtree -- that version never actually used depth or branching
+    // despite the name, which is why it always tied COST exactly. Higher
+    // score survives longer: bigger (shared-prefix) and shallower and
+    // more-recently-touched subtrees score higher. `descendants` is the
+    // WHOLE subtree's size (every node beneath the candidate, not just its
+    // direct children) -- the caller passes node_count-1 from the same
+    // stats() walk already used elsewhere in this loop, so a node with one
+    // deeply-branching child scores higher than one with a single
+    // childless child. A free function (not &self) so it's testable in
+    // isolation without
     // constructing graph/clock state.
-    fn tcgstruct_score(recent:u64,descendants:usize,depth:usize)->f64 {
+    fn tcg_score(recent:u64,descendants:usize,depth:usize)->f64 {
         recent as f64*(descendants as f64+1.0)/(depth as f64+1.0)
     }
     fn metadata_bytes(&self)->u64 {(self.sketch.len()*2+self.restore_ms.len()*8) as u64}
@@ -104,14 +91,14 @@ impl Engine {
         let mut n=0;for g in self.graphs.values_mut() {for id in g.drain_reclaimable_sandboxes() {self.snapshot_bytes.remove(&id);self.restore_ms.remove(&id);n+=1;}}n
     }
     fn evict(&mut self, capacity:u64,unit:&str,policy:&str)->Value {
-        assert!(["LRU","LFU","COST","SIZE","DENSITY","PROBATION","EXACT","SKETCH","TCG","TCGSTRUCT"].contains(&policy),"unknown policy");
+        assert!(["LRU","LFU","COST","SIZE","DENSITY","PROBATION","EXACT","SKETCH","TCG"].contains(&policy),"unknown policy");
         let mut nodes=0;let mut bytes=0;let mut subtrees=0;let mut marked=0;let mut deleted=0;
         while self.total(unit)>capacity {
             let mut candidates=vec![];
             for (task,g) in &self.graphs {
                 let mut paths=vec![];collect(&g.root,&mut vec![],&mut paths);
                 for p in paths {
-                    let mut node=&g.root;let mut prefix_ms=0.0;for key in &p {prefix_ms+=node.runtime as f64;node=&node.children[key];}
+                    let mut node=&g.root;for key in &p {node=&node.children[key];}
                     let (node_count,_,graph_bytes,ids,hits)=stats(node);
                     let exact=node.walk_subtcg(0u64,&mut |v,n|v+n.number_of_cache_hits);
                     let charged=graph_bytes+ids.iter().filter(|id|self.restore_ms.contains_key(*id)).count() as u64*8+ids.iter().map(|id|self.snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
@@ -121,8 +108,7 @@ impl Engine {
                     let score=match policy {
                         "LFU"=>hits as f64,"LRU"=>recent as f64,
                         "COST"=>benefit/charged.max(1) as f64,
-                        "TCG"=>self.tcg_benefit(node,prefix_ms)/charged.max(1) as f64,
-                        "TCGSTRUCT"=>Self::tcgstruct_score(recent,(node_count-1) as usize,p.len()),
+                        "TCG"=>Self::tcg_score(recent,(node_count-1) as usize,p.len()),
                         "SIZE"=>-(charged as f64),
                         "DENSITY"=>hits as f64 / if unit=="entries" {node_count.max(1) as f64} else {charged.max(1) as f64},
                         "PROBATION"=>if exact>0 {1.0} else {0.0},
@@ -188,16 +174,16 @@ fn main(){
     fn value_insert(e:&mut Engine,key:&str,value:&str,cost:u64,snapshot:Option<&str>,bytes:u64){
         e.command(json!({"op":"insert","task":"t","path":[key],"value":value,"runtime_ms":cost,"sandbox_id":snapshot,"snapshot_bytes":bytes}));
     }
-    #[test] fn tcgstruct_rewards_branching_holding_depth_and_recency_fixed() {
-        assert!(Engine::tcgstruct_score(10,0,1) < Engine::tcgstruct_score(10,3,1));
+    #[test] fn tcg_rewards_branching_holding_depth_and_recency_fixed() {
+        assert!(Engine::tcg_score(10,0,1) < Engine::tcg_score(10,3,1));
     }
-    #[test] fn tcgstruct_penalizes_depth_holding_branching_and_recency_fixed() {
-        assert!(Engine::tcgstruct_score(10,2,5) < Engine::tcgstruct_score(10,2,1));
+    #[test] fn tcg_penalizes_depth_holding_branching_and_recency_fixed() {
+        assert!(Engine::tcg_score(10,2,5) < Engine::tcg_score(10,2,1));
     }
-    #[test] fn tcgstruct_rewards_recency_holding_depth_and_branching_fixed() {
-        assert!(Engine::tcgstruct_score(1,2,1) < Engine::tcgstruct_score(100,2,1));
+    #[test] fn tcg_rewards_recency_holding_depth_and_branching_fixed() {
+        assert!(Engine::tcg_score(1,2,1) < Engine::tcg_score(100,2,1));
     }
-    #[test] fn tcgstruct_counts_the_whole_subtree_not_just_direct_children() {
+    #[test] fn tcg_counts_the_whole_subtree_not_just_direct_children() {
         // "a" has 1 direct child which itself has 2 children of its own
         // (3 total descendants). "b" has 3 direct children and no
         // grandchildren (3 total descendants too). Equal total subtree size
@@ -220,14 +206,14 @@ fn main(){
         assert_eq!(e.graphs["t"].root.children["b"].children.len(),3);
         assert_eq!(count_a-1,count_b-1); // ...but whole-subtree descendant count ties
     }
-    #[test] fn tcgstruct_evicts_the_lowest_scoring_subtree_end_to_end() {
+    #[test] fn tcg_evicts_the_lowest_scoring_subtree_end_to_end() {
         // Every node (not just leaves) is its own eviction candidate, and
         // depth penalizes a candidate's own score -- so this intentionally
         // keeps the tree shallow (depth 1-2) rather than trying to show
         // branching "protecting" a whole subtree, which a deep descendant's
         // own heavy depth penalty would undercut. The three isolated
-        // tcgstruct_* tests above already prove each factor's direction
-        // precisely; this just confirms the engine wires TCGSTRUCT
+        // tcg_* tests above already prove each factor's direction
+        // precisely; this just confirms the engine wires TCG
         // end-to-end and removes the correct whole subtree.
         // scores: shallow=1*(0+1)/(1+1)=0.5, mid=3*(1+1)/(1+1)=3.0,
         // mid/deep=3*(0+1)/(2+1)=1.0 -- "shallow" is the unique minimum.
@@ -235,32 +221,19 @@ fn main(){
         insert(&mut e,vec!["shallow"],None);    // clock 1
         insert(&mut e,vec!["mid"],None);        // clock 2
         insert(&mut e,vec!["mid","deep"],None); // clock 3
-        let r=e.evict(2,"entries","TCGSTRUCT"); // 3 nodes -> 2: removes "shallow" only
+        let r=e.evict(2,"entries","TCG"); // 3 nodes -> 2: removes "shallow" only
         assert_eq!(r["nodes"],1);
         assert!(!e.graphs["t"].root.children.contains_key("shallow"));
         assert!(e.graphs["t"].root.children.contains_key("mid"));
         assert!(e.graphs["t"].root.children["mid"].children.contains_key("deep"));
     }
-    #[test] fn tcg_values_ancestor_work_and_subtracts_restore_cost() {
+    #[test] fn tcg_charges_leased_restore_metadata_regardless_of_scoring() {
+        // metadata_bytes()/restore_ms accounting is generic plumbing (shared
+        // with byte-budget charging for any policy), independent of which
+        // formula TCG's score uses -- still exercised here so removing the
+        // old hit-based formula doesn't silently drop this coverage.
         let mut e=Engine::default();e.command(json!({"op":"reset","policy":"TCG"}));
-        value_insert(&mut e,"a","v",1000,None,0);
-        e.command(json!({"op":"insert","task":"t","path":["a","b"],"value":"v","runtime_ms":10,"sandbox_id":"s","snapshot_bytes":100,"restore_ms":100.0}));
-        let n=&e.graphs["t"].root.children["a"].children["b"];
-        assert_eq!(e.tcg_benefit(n,1000.0),920.0);
-        e.command(json!({"op":"find","task":"t","path":["a","b","missing"]}));
-        let n=&e.graphs["t"].root.children["a"].children["b"];
-        assert!(e.tcg_benefit(n,1000.0)>920.0);
-        e.restore_ms.insert("s".into(),2000.0);
-        let n=&e.graphs["t"].root.children["a"].children["b"];
-        assert_eq!(e.tcg_benefit(n,1000.0),10.0);
-        e.restore_ms.clear();assert_eq!(e.tcg_benefit(&e.graphs["t"].root.children["a"].children["b"],1000.0),10.0);
-    }
-    #[test] fn tcg_retains_useful_snapshot_and_accounts_leased_metadata() {
-        let mut e=Engine::default();e.command(json!({"op":"reset","policy":"TCG"}));
-        for (key,restore) in [("a",1.0),("b",2000.0)] {
-            e.command(json!({"op":"insert","task":"t","path":[key],"value":"v","runtime_ms":1000,"sandbox_id":key,"snapshot_bytes":100,"restore_ms":restore}));
-        }
-        e.evict(1,"entries","TCG");assert!(e.graphs["t"].root.children.contains_key("a"));
+        e.command(json!({"op":"insert","task":"t","path":["a"],"value":"v","runtime_ms":1000,"sandbox_id":"a","snapshot_bytes":100,"restore_ms":1.0}));
         assert_eq!(e.metadata_bytes(),8);
         e.command(json!({"op":"find","task":"t","path":["a","missing"]}));
         e.evict(0,"bytes","TCG");assert_eq!(e.total("bytes"),108);
