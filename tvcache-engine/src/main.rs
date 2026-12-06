@@ -97,7 +97,7 @@ impl Engine {
             for (task,g) in &self.graphs {
                 let mut paths=vec![];collect(&g.root,&mut vec![],&mut paths);
                 for p in paths {
-                    let mut node=&g.root;for key in &p {node=&node.children[key];}
+                    let mut node=&g.root;let mut path_runtime=node.runtime as f64;for key in &p {node=&node.children[key];path_runtime+=node.runtime as f64;}
                     let (node_count,_,graph_bytes,ids,hits)=stats(node);
                     let exact=node.walk_subtcg(0u64,&mut |v,n|v+n.number_of_cache_hits);
                     let charged=graph_bytes+ids.iter().filter(|id|self.restore_ms.contains_key(*id)).count() as u64*8+ids.iter().map(|id|self.snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
@@ -110,10 +110,15 @@ impl Engine {
                     // same as answer bytes means a large-but-cheap-to-restore
                     // snapshot gets evicted just as readily as an equally
                     // large answer that saves nothing by being kept. Instead
-                    // scale snapshot bytes down by restore_ms/rebuild_ms (how
-                    // much cheaper restoring is than redoing the subtree's
-                    // own work from scratch): a snapshot that restores in a
-                    // fraction of its rebuild time is charged a fraction of
+                    // scale snapshot bytes down by restore_ms/rebuild_ms: the
+                    // rebuild cost is path_runtime, the cost to replay every
+                    // tool call from the root down to this node (what
+                    // restoring the snapshot actually avoids paying again) --
+                    // NOT the subtree below it, which can be tiny even when
+                    // the snapshot it anchors is large, since the snapshot
+                    // captures the whole ancestor chain's state, not just
+                    // what's beneath this node. A snapshot that restores in a
+                    // fraction of that replay time is charged a fraction of
                     // its bytes, so it survives evictions that an equally
                     // large but non-discounted answer would not. Unknown
                     // restore cost (no restore_ms recorded) falls back to the
@@ -122,8 +127,7 @@ impl Engine {
                     let cost_charged=if policy=="COST" {
                         let snapshot_raw=ids.iter().map(|id|self.snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
                         let restore_total=ids.iter().filter_map(|id|self.restore_ms.get(id)).sum::<f64>();
-                        let rebuild_ms=node.walk_subtcg(0.0,&mut |v,n|v+n.runtime as f64).max(1.0);
-                        let discount=if restore_total>0.0 {(restore_total/rebuild_ms).min(1.0)} else {1.0};
+                        let discount=if restore_total>0.0 {(restore_total/path_runtime.max(1.0)).min(1.0)} else {1.0};
                         graph_bytes+ids.iter().filter(|id|self.restore_ms.contains_key(*id)).count() as u64*8+(snapshot_raw as f64*discount) as u64
                     } else {0};
                     let score=match policy {
@@ -318,6 +322,29 @@ fn main(){
         e.evict(1,"entries","COST");
         assert!(!e.graphs["t"].root.children.contains_key("a"));
         assert!(e.graphs["t"].root.children.contains_key("b"));
+    }
+    #[test] fn cost_discounts_against_the_whole_root_to_node_path_not_just_the_subtree_below(){
+        let mut e=Engine::default();
+        // "a" is an expensive ancestor (100,000ms) with no snapshot of its
+        // own.
+        value_insert(&mut e,"a","v",100000,None,0);
+        // "a/b" is cheap on its own (1ms) and has no children, so a
+        // subtree-only rebuild estimate would see just that 1ms -- but
+        // reconstructing "a/b"'s sandbox from nothing still means replaying
+        // "a" first, so the real rebuild cost is ~100,001ms. Its
+        // 1,000,000-byte snapshot restores in 100ms: a steep discount
+        // against the true root-to-node path cost (100/100001), but none at
+        // all against the (wrong) subtree-only cost of 1ms (100/1, capped at
+        // no discount).
+        e.command(json!({"op":"insert","task":"t","path":["a","b"],"value":"v","runtime_ms":1,"sandbox_id":"snap_b","snapshot_bytes":1_000_000,"restore_ms":100.0}));
+        // "c": same benefit as "b" (1ms, no hits), no snapshot, but a value
+        // large enough that it only loses to "b" once "b" is correctly
+        // discounted against the full path cost.
+        value_insert(&mut e,"c",&"x".repeat(2000),1,None,0);
+        e.evict(2,"entries","COST");
+        assert!(e.graphs["t"].root.children.contains_key("a"));
+        assert!(e.graphs["t"].root.children["a"].children.contains_key("b"));
+        assert!(!e.graphs["t"].root.children.contains_key("c"));
     }
     #[test] fn size_evicts_largest_subtree(){
         let mut e=Engine::default();value_insert(&mut e,"a",&"x".repeat(1000),1,None,0);value_insert(&mut e,"b","v",1,None,0);
