@@ -89,6 +89,62 @@ impl Engine {
     fn drain(&mut self)->usize {
         let mut n=0;for g in self.graphs.values_mut() {for id in g.drain_reclaimable_sandboxes() {self.snapshot_bytes.remove(&id);self.restore_ms.remove(&id);n+=1;}}n
     }
+    // Shared by eviction scoring and admission's frontier/would-admit check
+    // so the two can never drift apart. See the longer comment at the COST
+    // call site in evict() for why path_runtime (not subtree runtime) is the
+    // rebuild-cost denominator for the snapshot discount.
+    fn cost_score(graph_bytes:u64,ids:&[String],snapshot_bytes:&BTreeMap<String,u64>,restore_ms:&BTreeMap<String,f64>,path_runtime:f64,benefit:f64)->f64 {
+        let snapshot_raw=ids.iter().map(|id|snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
+        let restore_total=ids.iter().filter_map(|id|restore_ms.get(id)).sum::<f64>();
+        let discount=if restore_total>0.0 {(restore_total/path_runtime.max(1.0)).min(1.0)} else {1.0};
+        let charged=graph_bytes+ids.iter().filter(|id|restore_ms.contains_key(*id)).count() as u64*8+(snapshot_raw as f64*discount) as u64;
+        benefit/charged.max(1) as f64
+    }
+    // The lowest COST score among everything currently resident -- the bar
+    // a brand-new candidate must clear to be worth creating when admitting
+    // it would push the cache over capacity. NEG_INFINITY (always admit)
+    // when nothing is resident yet to compare against.
+    fn cost_frontier(&self)->f64 {
+        let mut min_score=f64::INFINITY;
+        for g in self.graphs.values() {
+            let mut paths=vec![];collect(&g.root,&mut vec![],&mut paths);
+            for p in paths {
+                let mut node=&g.root;let mut path_runtime=node.runtime as f64;for key in &p {node=&node.children[key];path_runtime+=node.runtime as f64;}
+                let (_,_,graph_bytes,ids,_)=stats(node);
+                let benefit=node.walk_subtcg(0.0,&mut |v,n|v+(1.0+n.number_of_cache_hits as f64)*n.runtime as f64);
+                min_score=min_score.min(Self::cost_score(graph_bytes,&ids,&self.snapshot_bytes,&self.restore_ms,path_runtime,benefit));
+            }
+        }
+        if min_score.is_finite() {min_score} else {f64::NEG_INFINITY}
+    }
+    // COST-only admission gate: reject a prospective snapshot when creating
+    // it would push the cache over capacity (not just when it's over
+    // capacity right now -- evict() already runs after every insert, so by
+    // the time the next candidate shows up the cache usually looks like it
+    // has "room" again, even though this very candidate would immediately
+    // blow back over budget) and it wouldn't even beat the weakest thing
+    // currently resident -- it would just get evicted again almost
+    // immediately, so paying to create it is pure waste. This is
+    // independent of the eviction-time discount above: that decides what
+    // survives once something exists; this decides whether it's worth
+    // bringing into existence at all under pressure.
+    fn would_admit_cost(&self,task:&str,p:&[String],runtime_ms:u32,snapshot_bytes:u64,restore_ms:Option<f64>,capacity:u64,unit:&str)->bool {
+        let has_metadata=restore_ms.is_some();
+        let added=if unit=="entries" {1} else {snapshot_bytes+if has_metadata{8}else{0}};
+        if self.total(unit)+added<=capacity {return true;}
+        let frontier=self.cost_frontier();
+        if frontier==f64::NEG_INFINITY {return true;}
+        let mut path_runtime=0.0;
+        if let Some(g)=self.graphs.get(task) {
+            let mut node=&g.root;path_runtime+=node.runtime as f64;
+            if !p.is_empty() {for key in &p[..p.len()-1] {match node.children.get(key) {Some(n)=>{node=n;path_runtime+=node.runtime as f64;},None=>break}}}
+        }
+        path_runtime+=runtime_ms as f64;
+        let benefit=runtime_ms as f64; // brand new: (1 + 0 past hits) * runtime
+        let discount=match restore_ms {Some(ms) if ms>0.0=>(ms/path_runtime.max(1.0)).min(1.0),_=>1.0};
+        let charged=(snapshot_bytes as f64*discount) as u64+if has_metadata{8} else {0};
+        benefit/(charged.max(1) as f64)>frontier
+    }
     fn evict(&mut self, capacity:u64,unit:&str,policy:&str)->Value {
         assert!(["LRU","LFU","COST","SIZE","DENSITY","PROBATION","EXACT","SKETCH","TCG"].contains(&policy),"unknown policy");
         let mut nodes=0;let mut bytes=0;let mut subtrees=0;let mut marked=0;let mut deleted=0;
@@ -124,15 +180,9 @@ impl Engine {
                     // restore cost (no restore_ms recorded) falls back to the
                     // original full-byte charge -- no discount without
                     // evidence it's warranted.
-                    let cost_charged=if policy=="COST" {
-                        let snapshot_raw=ids.iter().map(|id|self.snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
-                        let restore_total=ids.iter().filter_map(|id|self.restore_ms.get(id)).sum::<f64>();
-                        let discount=if restore_total>0.0 {(restore_total/path_runtime.max(1.0)).min(1.0)} else {1.0};
-                        graph_bytes+ids.iter().filter(|id|self.restore_ms.contains_key(*id)).count() as u64*8+(snapshot_raw as f64*discount) as u64
-                    } else {0};
                     let score=match policy {
                         "LFU"=>hits as f64,"LRU"=>recent as f64,
-                        "COST"=>benefit/cost_charged.max(1) as f64,
+                        "COST"=>Self::cost_score(graph_bytes,&ids,&self.snapshot_bytes,&self.restore_ms,path_runtime,benefit),
                         "TCG"=>Self::tcg_score(recent,(node_count-1) as usize,p.len()),
                         "SIZE"=>-(charged as f64),
                         "DENSITY"=>hits as f64 / if unit=="entries" {node_count.max(1) as f64} else {charged.max(1) as f64},
@@ -182,6 +232,15 @@ impl Engine {
                 json!({"inserted":result.0,"snapshot_inserted":result.1})
             },
             "unref"=>{let g=self.graphs.entry(task).or_default();let remaining=g.decrement_sandbox_reference(v["sandbox_id"].as_str().unwrap());let deleted=self.drain();json!({"remaining":remaining,"deleted":deleted})},
+            "would_admit"=>{
+                let p=path(&v);
+                let runtime_ms=v["runtime_ms"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32;
+                let snapshot_bytes=v["snapshot_bytes"].as_u64().unwrap_or(0);
+                let restore_ms=v["restore_ms"].as_f64();
+                let capacity=v["capacity"].as_u64().unwrap_or(u64::MAX);
+                let unit=v["unit"].as_str().unwrap_or("bytes");
+                json!({"admit":self.would_admit_cost(&task,&p,runtime_ms,snapshot_bytes,restore_ms,capacity,unit)})
+            },
             "fork"=>{let g=self.graphs.entry(task).or_default();json!({"ema_ms":g.record_fork_cost(v["ms"].as_u64().unwrap().max(1) as u32)})},
             "evict"=>self.evict(v["capacity"].as_u64().unwrap(),v["unit"].as_str().unwrap(),v["policy"].as_str().unwrap()),
             "stats"=>json!({"nodes":self.total("entries"),"bytes":self.total("bytes"),"snapshot_bytes":self.snapshot_storage(),"graph_bytes":self.total("bytes")-self.snapshot_storage()-self.metadata_bytes(),"policy_metadata_bytes":self.metadata_bytes(),"snapshots":self.graphs.values().map(|g|g.number_of_sandboxes).sum::<u32>()}),
@@ -345,6 +404,30 @@ fn main(){
         assert!(e.graphs["t"].root.children.contains_key("a"));
         assert!(e.graphs["t"].root.children["a"].children.contains_key("b"));
         assert!(!e.graphs["t"].root.children.contains_key("c"));
+    }
+    #[test] fn would_admit_cost_always_admits_when_there_is_room(){
+        let mut e=Engine::default();value_insert(&mut e,"a","v",100,None,0);
+        let r=e.command(json!({"op":"would_admit","task":"t","path":["b"],"runtime_ms":1,"snapshot_bytes":1_000_000,"restore_ms":1.0,"capacity":1_000_000_000u64,"unit":"bytes"}));
+        assert_eq!(r["admit"],true);
+    }
+    #[test] fn would_admit_cost_rejects_a_weak_candidate_when_the_cache_is_full(){
+        let mut e=Engine::default();
+        // Resident "a" is both cheap to hold and highly valuable: tiny bytes,
+        // huge runtime -> a very high COST score, setting a high bar (the
+        // frontier) for admission once the cache is full.
+        value_insert(&mut e,"a","v",100000,None,0);
+        let capacity=e.total("bytes"); // already "full" relative to current contents
+        // A brand-new, cheap-to-run candidate with a huge, undiscounted
+        // snapshot (no restore_ms given) scores far below "a" -- it would
+        // just get evicted again almost immediately, so it shouldn't be
+        // admitted in the first place.
+        let r=e.command(json!({"op":"would_admit","task":"t","path":["z"],"runtime_ms":1,"snapshot_bytes":1_000_000,"restore_ms":null,"capacity":capacity,"unit":"bytes"}));
+        assert_eq!(r["admit"],false);
+        // A candidate that's expensive to rebuild (so caching it is
+        // genuinely valuable) and restores for a tiny fraction of that cost
+        // clears the same frontier easily.
+        let r=e.command(json!({"op":"would_admit","task":"t","path":["z"],"runtime_ms":1000000,"snapshot_bytes":1000,"restore_ms":1.0,"capacity":capacity,"unit":"bytes"}));
+        assert_eq!(r["admit"],true);
     }
     #[test] fn size_evicts_largest_subtree(){
         let mut e=Engine::default();value_insert(&mut e,"a",&"x".repeat(1000),1,None,0);value_insert(&mut e,"b","v",1,None,0);
