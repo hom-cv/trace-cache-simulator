@@ -7,7 +7,7 @@ matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 p=argparse.ArgumentParser();p.add_argument('directory',type=Path);d=p.parse_args().directory;r=json.loads((d/'comparison.json').read_text())
 rows=[s for s in r['summaries'] if s['capacity']==2**30];base=next(s for s in r['summaries'] if s['capacity']==0)
-labels={'LRU':'LRU','LFU':'LFU','COST':'Cost-aware','SIZE':'Size-aware','TCG':'TCG-aware'};palette={'LRU':'#2474b5','LFU':'#e7902a','COST':'#28844b','SIZE':'#9662b0','TCG':'#c64141'}
+labels={'LRU':'LRU','LFU':'LFU','COST':'Cost-aware','SIZE':'Size-aware','TCG':'TCG-aware','TCGSTRUCT':'TCG-aware (structural)'};palette={'LRU':'#2474b5','LFU':'#e7902a','COST':'#28844b','SIZE':'#9662b0','TCG':'#c64141','TCGSTRUCT':'#2a2a2a'}
 names=['No cache']+[labels[s['policy']] for s in rows];colors=['#777777']+[palette[s['policy']] for s in rows];rows=[base]+rows
 fig,axs=plt.subplots(1,2,figsize=(13,5.7));fig.subplots_adjust(top=.78,bottom=.25,wspace=.25)
 fig.suptitle('Measured lifecycle costs: keep deferred cleanup separate',fontsize=20,fontweight='bold',y=.98)

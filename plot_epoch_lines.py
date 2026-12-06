@@ -9,9 +9,9 @@ from matplotlib.ticker import MaxNLocator
 p=argparse.ArgumentParser();p.add_argument('directory',type=Path);d=p.parse_args().directory
 life=json.loads((d/'comparison.json').read_text()).get('lifecycle_calibration')
 r=json.loads((d/'epoch-metrics.json').read_text());es=r['epochs'];ps=r['policies']
-names={'LRU':'LRU','LFU':'LFU','COST':'Cost-aware','SIZE':'Size-aware','TCG':'TCG-aware'}
-colors={'LRU':'#2474b5','LFU':'#e7902a','COST':'#28844b','SIZE':'#9662b0','TCG':'#c64141'}
-styles={'LRU':('-','o'),'LFU':('--','s'),'COST':(':','D'),'SIZE':('-.','^'),'TCG':('--','P')}
+names={'LRU':'LRU','LFU':'LFU','COST':'Cost-aware','SIZE':'Size-aware','TCG':'TCG-aware','TCGSTRUCT':'TCG-aware (structural)'}
+colors={'LRU':'#2474b5','LFU':'#e7902a','COST':'#28844b','SIZE':'#9662b0','TCG':'#c64141','TCGSTRUCT':'#2a2a2a'}
+styles={'LRU':('-','o'),'LFU':('--','s'),'COST':(':','D'),'SIZE':('-.','^'),'TCG':('--','P'),'TCGSTRUCT':('-.','X')}
 def vals(p,k):return np.array([next(x[k] for x in r['rows'] if x['policy']==p and x['epoch']==e) for e in es])
 plt.rcParams.update({'font.size':11,'axes.spines.top':False,'axes.spines.right':False})
 sets=[('epoch-trends','Cache policy performance across RL epochs',[

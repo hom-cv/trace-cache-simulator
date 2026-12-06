@@ -77,6 +77,18 @@ impl Engine {
         for key in keys {benefit+=self.tcg_benefit(&node.children[key],prefix_ms);}
         benefit
     }
+    // Purely structural score: no hit counts or runtime, unlike every other
+    // policy here (TCG included -- it sums (1+hits)*runtime, which is why it
+    // ties COST on this dataset). Directly implements the original paper's
+    // own stated eviction heuristic ("depth of the node and the number of
+    // children... to avoid deleting [subtrees] that capture common
+    // prefixes") plus subtree recency. Higher score survives longer:
+    // branchier (shared-prefix) and shallower and more-recently-touched
+    // subtrees score higher. A free function (not &self) so it's testable
+    // in isolation without constructing graph/clock state.
+    fn tcgstruct_score(recent:u64,branching:usize,depth:usize)->f64 {
+        recent as f64*(branching as f64+1.0)/(depth as f64+1.0)
+    }
     fn metadata_bytes(&self)->u64 {(self.sketch.len()*2+self.restore_ms.len()*8) as u64}
     fn snapshot_storage(&self)->u64 { self.snapshot_bytes.values().sum() }
     fn total(&self,unit:&str)->u64 {
@@ -87,7 +99,7 @@ impl Engine {
         let mut n=0;for g in self.graphs.values_mut() {for id in g.drain_reclaimable_sandboxes() {self.snapshot_bytes.remove(&id);self.restore_ms.remove(&id);n+=1;}}n
     }
     fn evict(&mut self, capacity:u64,unit:&str,policy:&str)->Value {
-        assert!(["LRU","LFU","COST","SIZE","DENSITY","PROBATION","EXACT","SKETCH","TCG"].contains(&policy),"unknown policy");
+        assert!(["LRU","LFU","COST","SIZE","DENSITY","PROBATION","EXACT","SKETCH","TCG","TCGSTRUCT"].contains(&policy),"unknown policy");
         let mut nodes=0;let mut bytes=0;let mut subtrees=0;let mut marked=0;let mut deleted=0;
         while self.total(unit)>capacity {
             let mut candidates=vec![];
@@ -105,6 +117,7 @@ impl Engine {
                         "LFU"=>hits as f64,"LRU"=>recent as f64,
                         "COST"=>benefit/charged.max(1) as f64,
                         "TCG"=>self.tcg_benefit(node,prefix_ms)/charged.max(1) as f64,
+                        "TCGSTRUCT"=>Self::tcgstruct_score(recent,node.children.len(),p.len()),
                         "SIZE"=>-(charged as f64),
                         "DENSITY"=>hits as f64 / if unit=="entries" {node_count.max(1) as f64} else {charged.max(1) as f64},
                         "PROBATION"=>if exact>0 {1.0} else {0.0},
@@ -169,6 +182,36 @@ fn main(){
     fn insert(e:&mut Engine,p:Vec<&str>,sid:Option<&str>){e.command(json!({"op":"insert","task":"t","path":p,"value":"v","sandbox_id":sid}));}
     fn value_insert(e:&mut Engine,key:&str,value:&str,cost:u64,snapshot:Option<&str>,bytes:u64){
         e.command(json!({"op":"insert","task":"t","path":[key],"value":value,"runtime_ms":cost,"sandbox_id":snapshot,"snapshot_bytes":bytes}));
+    }
+    #[test] fn tcgstruct_rewards_branching_holding_depth_and_recency_fixed() {
+        assert!(Engine::tcgstruct_score(10,0,1) < Engine::tcgstruct_score(10,3,1));
+    }
+    #[test] fn tcgstruct_penalizes_depth_holding_branching_and_recency_fixed() {
+        assert!(Engine::tcgstruct_score(10,2,5) < Engine::tcgstruct_score(10,2,1));
+    }
+    #[test] fn tcgstruct_rewards_recency_holding_depth_and_branching_fixed() {
+        assert!(Engine::tcgstruct_score(1,2,1) < Engine::tcgstruct_score(100,2,1));
+    }
+    #[test] fn tcgstruct_evicts_the_lowest_scoring_subtree_end_to_end() {
+        // Every node (not just leaves) is its own eviction candidate, and
+        // depth penalizes a candidate's own score -- so this intentionally
+        // keeps the tree shallow (depth 1-2) rather than trying to show
+        // branching "protecting" a whole subtree, which a deep descendant's
+        // own heavy depth penalty would undercut. The three isolated
+        // tcgstruct_* tests above already prove each factor's direction
+        // precisely; this just confirms the engine wires TCGSTRUCT
+        // end-to-end and removes the correct whole subtree.
+        // scores: shallow=1*(0+1)/(1+1)=0.5, mid=3*(1+1)/(1+1)=3.0,
+        // mid/deep=3*(0+1)/(2+1)=1.0 -- "shallow" is the unique minimum.
+        let mut e=Engine::default();
+        insert(&mut e,vec!["shallow"],None);    // clock 1
+        insert(&mut e,vec!["mid"],None);        // clock 2
+        insert(&mut e,vec!["mid","deep"],None); // clock 3
+        let r=e.evict(2,"entries","TCGSTRUCT"); // 3 nodes -> 2: removes "shallow" only
+        assert_eq!(r["nodes"],1);
+        assert!(!e.graphs["t"].root.children.contains_key("shallow"));
+        assert!(e.graphs["t"].root.children.contains_key("mid"));
+        assert!(e.graphs["t"].root.children["mid"].children.contains_key("deep"));
     }
     #[test] fn tcg_values_ancestor_work_and_subtracts_restore_cost() {
         let mut e=Engine::default();e.command(json!({"op":"reset","policy":"TCG"}));
