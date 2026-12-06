@@ -17,7 +17,6 @@ struct Engine {
     clock: u64,
     snapshot_bytes: BTreeMap<String,u64>,
     restore_ms: BTreeMap<String,f64>,
-    tcg_policy: bool,
     sketch: Vec<u16>,
     requests: u64,
 
@@ -104,10 +103,32 @@ impl Engine {
                     let charged=graph_bytes+ids.iter().filter(|id|self.restore_ms.contains_key(*id)).count() as u64*8+ids.iter().map(|id|self.snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
                     let benefit=node.walk_subtcg(0.0,&mut |v,n|v+(1.0+n.number_of_cache_hits as f64)*n.runtime as f64);
                     let recent=self.touched.iter().filter(|((t,q),_)|t==task && q.starts_with(&p)).map(|(_,v)|*v).max().unwrap_or(0);
-                    // LFU = subtree aggregate exact/LPM hits; LRU breaks ties.
+                    // COST-only: a snapshot is expensive to recreate but cheap
+                    // to restore once it exists, and every descendant reuses
+                    // it -- unlike a plain cached answer, which only pays off
+                    // for its own exact node. Charging snapshot bytes the
+                    // same as answer bytes means a large-but-cheap-to-restore
+                    // snapshot gets evicted just as readily as an equally
+                    // large answer that saves nothing by being kept. Instead
+                    // scale snapshot bytes down by restore_ms/rebuild_ms (how
+                    // much cheaper restoring is than redoing the subtree's
+                    // own work from scratch): a snapshot that restores in a
+                    // fraction of its rebuild time is charged a fraction of
+                    // its bytes, so it survives evictions that an equally
+                    // large but non-discounted answer would not. Unknown
+                    // restore cost (no restore_ms recorded) falls back to the
+                    // original full-byte charge -- no discount without
+                    // evidence it's warranted.
+                    let cost_charged=if policy=="COST" {
+                        let snapshot_raw=ids.iter().map(|id|self.snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
+                        let restore_total=ids.iter().filter_map(|id|self.restore_ms.get(id)).sum::<f64>();
+                        let rebuild_ms=node.walk_subtcg(0.0,&mut |v,n|v+n.runtime as f64).max(1.0);
+                        let discount=if restore_total>0.0 {(restore_total/rebuild_ms).min(1.0)} else {1.0};
+                        graph_bytes+ids.iter().filter(|id|self.restore_ms.contains_key(*id)).count() as u64*8+(snapshot_raw as f64*discount) as u64
+                    } else {0};
                     let score=match policy {
                         "LFU"=>hits as f64,"LRU"=>recent as f64,
-                        "COST"=>benefit/charged.max(1) as f64,
+                        "COST"=>benefit/cost_charged.max(1) as f64,
                         "TCG"=>Self::tcg_score(recent,(node_count-1) as usize,p.len()),
                         "SIZE"=>-(charged as f64),
                         "DENSITY"=>hits as f64 / if unit=="entries" {node_count.max(1) as f64} else {charged.max(1) as f64},
@@ -138,7 +159,7 @@ impl Engine {
         let op=v["op"].as_str().unwrap();
         let task=v["task"].as_str().unwrap_or("").to_string();
         match op {
-            "reset"=>{*self=Self::default();self.tcg_policy=v["policy"]=="TCG";if v["policy"]=="SKETCH" {self.sketch=vec![0;1024];} json!({"ok":true})},
+            "reset"=>{*self=Self::default();if v["policy"]=="SKETCH" {self.sketch=vec![0;1024];} json!({"ok":true})},
             "find"=>{
                 let p=path(&v);self.observe(&task,&p);let g=self.graphs.entry(task.clone()).or_default();
                 let (value,(sp,sid))=g.find(p.clone());
@@ -152,7 +173,7 @@ impl Engine {
                 let sid=v["sandbox_id"].as_str().map(str::to_string);
                 let value=v["value"].as_str().map(str::to_string);
                 let result=g.insert(p.clone(),value,sid.clone(),v["runtime_ms"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,None,false);
-                if result.1 {if let Some(id)=sid {if self.tcg_policy {if let Some(ms)=v["restore_ms"].as_f64() {assert!(ms.is_finite() && ms>=0.0);self.restore_ms.insert(id.clone(),ms);}}self.snapshot_bytes.insert(id,v["snapshot_bytes"].as_u64().unwrap_or(0));}}
+                if result.1 {if let Some(id)=sid {if let Some(ms)=v["restore_ms"].as_f64() {assert!(ms.is_finite() && ms>=0.0);self.restore_ms.insert(id.clone(),ms);}self.snapshot_bytes.insert(id,v["snapshot_bytes"].as_u64().unwrap_or(0));}}
                 if result.0 {self.touch(&task,&p);}
                 json!({"inserted":result.0,"snapshot_inserted":result.1})
             },
@@ -173,6 +194,9 @@ fn main(){
     fn insert(e:&mut Engine,p:Vec<&str>,sid:Option<&str>){e.command(json!({"op":"insert","task":"t","path":p,"value":"v","sandbox_id":sid}));}
     fn value_insert(e:&mut Engine,key:&str,value:&str,cost:u64,snapshot:Option<&str>,bytes:u64){
         e.command(json!({"op":"insert","task":"t","path":[key],"value":value,"runtime_ms":cost,"sandbox_id":snapshot,"snapshot_bytes":bytes}));
+    }
+    fn snapshot_insert(e:&mut Engine,key:&str,cost:u64,bytes:u64,restore_ms:f64){
+        e.command(json!({"op":"insert","task":"t","path":[key],"value":"v","runtime_ms":cost,"sandbox_id":key,"snapshot_bytes":bytes,"restore_ms":restore_ms}));
     }
     #[test] fn tcg_rewards_branching_holding_depth_and_recency_fixed() {
         assert!(Engine::tcg_score(10,0,1) < Engine::tcg_score(10,3,1));
@@ -267,6 +291,33 @@ fn main(){
         e.evict(1,"entries","COST");assert!(e.graphs["t"].root.children.contains_key("a"));
         let mut e=Engine::default();value_insert(&mut e,"a",&"x".repeat(1000),100,None,0);value_insert(&mut e,"b","v",100,None,0);
         e.evict(1,"entries","COST");assert!(e.graphs["t"].root.children.contains_key("b"));
+    }
+    #[test] fn cost_protects_a_snapshot_that_restores_far_cheaper_than_rebuilding(){
+        let mut e=Engine::default();
+        // "a": identical benefit to "b" (1000ms runtime, no hits), but its
+        // snapshot is huge (1,000,000 bytes) and restores 1000x cheaper than
+        // rebuilding the subtree would cost (1ms vs 1000ms) -- the discount
+        // (restore_ms/rebuild_ms) shrinks its charge to ~1000 bytes.
+        snapshot_insert(&mut e,"a",1000,1_000_000,1.0);
+        // "b": same runtime/benefit, no snapshot at all, but a big enough
+        // plain answer that its (non-discounted) bytes exceed "a"'s
+        // discounted charge -- without the discount "a" would lose this
+        // comparison outright (1,000,000 raw bytes vs 2,000).
+        value_insert(&mut e,"b",&"x".repeat(2000),1000,None,0);
+        e.evict(1,"entries","COST");
+        assert!(e.graphs["t"].root.children.contains_key("a"));
+        assert!(!e.graphs["t"].root.children.contains_key("b"));
+    }
+    #[test] fn cost_still_charges_full_snapshot_bytes_without_a_known_restore_cost(){
+        let mut e=Engine::default();
+        // No restore_ms recorded for "a"'s snapshot -- nothing to discount
+        // against, so this must fall back to the original full-byte charge
+        // (same outcome the un-discounted formula always gave).
+        e.command(json!({"op":"insert","task":"t","path":["a"],"value":"v","runtime_ms":1000,"sandbox_id":"a","snapshot_bytes":1_000_000}));
+        value_insert(&mut e,"b","v",1000,None,0);
+        e.evict(1,"entries","COST");
+        assert!(!e.graphs["t"].root.children.contains_key("a"));
+        assert!(e.graphs["t"].root.children.contains_key("b"));
     }
     #[test] fn size_evicts_largest_subtree(){
         let mut e=Engine::default();value_insert(&mut e,"a",&"x".repeat(1000),1,None,0);value_insert(&mut e,"b","v",1,None,0);
