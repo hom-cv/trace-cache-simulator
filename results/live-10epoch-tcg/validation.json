@@ -1,0 +1,11 @@
+{
+  "baseline_summaries_unchanged": true,
+  "baseline_request_decisions_unchanged": true,
+  "cost_component_sums": true,
+  "removal_separated": true,
+  "no_cache_control": true,
+  "counts_and_budgets": true,
+  "epoch_totals": true,
+  "prefix_validation": "Every prefix decision equals the full replay prefix; epoch counts and costs sum to the existing full-run totals. Cache is not reset at epoch boundaries. All prefixes use the same full-trace conflicting-output exclusion mask.",
+  "prefix_replays": 50
+}

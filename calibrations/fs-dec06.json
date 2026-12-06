@@ -1,0 +1,146 @@
+{
+  "backend": "podman_export_import",
+  "measurement_manifest": {
+    "kind": "cpu_filesystem_calibration",
+    "source_run": "tb1-full-rl-62719133",
+    "job_id": "62736813",
+    "host": "nid200009",
+    "gpu_count": 0,
+    "repeats": 2,
+    "selection": "one shortest passing trajectory per task where available; otherwise shortest with >=2 calls; first and middle prefix",
+    "backend": "podman_export_import",
+    "network_mode": "slirp4netns",
+    "process_state_preserved": false,
+    "concurrency_reproduced": false,
+    "semantics": "Measured on replayed CPU states, not historical GPU-run measurements; only matching prefix and validated continuation can be exact-state samples.",
+    "sources": {
+      "events-814655.jsonl": "529dd9376ac0ddc3f08bdb44d3b79f78b4b89ddc50128043168afe974dbc9693"
+    }
+  },
+  "measurements_sha256": "0759d3d9ec86ae04121e7f556972dafc5f772da7d6ec9e4ff44b5b1e563d07cb",
+  "tasks": {
+    "cancel-async-tasks": {
+      "samples": 2,
+      "source_matching_samples": 2,
+      "distinct_prefixes": 1,
+      "create_ms": 7241.339382,
+      "restore_ms": 1812.7665625,
+      "storage_bytes": 222302208.0,
+      "ranges": {
+        "create_ms": [
+          6975.715112,
+          7506.963652
+        ],
+        "restore_ms": [
+          1758.79721,
+          1866.735915
+        ],
+        "storage_bytes": [
+          222302208,
+          222302208
+        ]
+      }
+    },
+    "fix-permissions": {
+      "samples": 2,
+      "source_matching_samples": 2,
+      "distinct_prefixes": 1,
+      "create_ms": 6656.840904000001,
+      "restore_ms": 1827.2709895,
+      "storage_bytes": 184553472.0,
+      "ranges": {
+        "create_ms": [
+          6023.085922,
+          7290.595886
+        ],
+        "restore_ms": [
+          1689.807053,
+          1964.734926
+        ],
+        "storage_bytes": [
+          184553472,
+          184553472
+        ]
+      }
+    },
+    "largest-eigenval": {
+      "samples": 2,
+      "source_matching_samples": 2,
+      "distinct_prefixes": 1,
+      "create_ms": 9444.3406425,
+      "restore_ms": 2164.6770429999997,
+      "storage_bytes": 314576896.0,
+      "ranges": {
+        "create_ms": [
+          9293.573070999999,
+          9595.108214
+        ],
+        "restore_ms": [
+          1996.823695,
+          2332.530391
+        ],
+        "storage_bytes": [
+          314576896,
+          314576896
+        ]
+      }
+    },
+    "parallelize-compute-squares": {
+      "samples": 4,
+      "source_matching_samples": 4,
+      "distinct_prefixes": 2,
+      "create_ms": 6772.1515770000005,
+      "restore_ms": 1835.3664465000002,
+      "storage_bytes": 184553472.0,
+      "ranges": {
+        "create_ms": [
+          6611.995768999999,
+          7016.347713
+        ],
+        "restore_ms": [
+          1822.827551,
+          2031.848339
+        ],
+        "storage_bytes": [
+          184553472,
+          184553472
+        ]
+      }
+    },
+    "recover-obfuscated-files": {
+      "samples": 2,
+      "source_matching_samples": 0,
+      "distinct_prefixes": 1,
+      "create_ms": 7253.071894000001,
+      "restore_ms": 2001.8833300000001,
+      "storage_bytes": 184553472.0,
+      "ranges": {
+        "create_ms": [
+          7220.597884,
+          7285.5459040000005
+        ],
+        "restore_ms": [
+          1872.46543,
+          2131.30123
+        ],
+        "storage_bytes": [
+          184553472,
+          184553472
+        ]
+      }
+    }
+  },
+  "excluded": [
+    {
+      "task_id": "recover-obfuscated-files",
+      "prefix_id": "4c8782613ec808f092e5a0a01ec6f24e09e148616d0f17b31a27ac3d87e52351",
+      "reason": "restore/isolation/continuation not all verified"
+    },
+    {
+      "task_id": "recover-obfuscated-files",
+      "prefix_id": "4c8782613ec808f092e5a0a01ec6f24e09e148616d0f17b31a27ac3d87e52351",
+      "reason": "restore/isolation/continuation not all verified"
+    }
+  ],
+  "semantics": "Per-task medians measured on validated CPU-replayed states; applying them to simulator states is an estimate. Allocated archive bytes proxy snapshot storage, not total image/layer storage. No process state; no full concurrency reproduction."
+}

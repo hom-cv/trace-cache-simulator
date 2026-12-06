@@ -1,0 +1,14 @@
+{
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/tvcache-engine/src/main.rs": "9c4e9ba8f3ed78c5e7b31b3adcbf761d02f328dde7c8b35e13486dd8502150aa",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/tvcache_replay.py": "0ca05cdb5095a752b2b0d6475fd30852b25d0e33df2ea169f0f6a7a947553b61",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/epoch_policy_report.py": "fd5d31dd3b47a6692ef35062fbf182498bfb7b60456006e87388bb7a26e8027d",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/plot_epoch_lines.py": "cc4c88a7e62c5106f372cd67b79450d24f3c705e4c1d86eba50e57572a81826d",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/plot_budget_lines.py": "3d3781bd29ce3f17029ca9a2eff0714ca7d7afaa87eacae3d1e9c9df09d312e6",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/plot_lifecycle_comparison.py": "0398a2f4a9de130aac8c8c51eaf85ded7c00ba1362957c17082e86ee6d08d3dc",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/validate_tcg_report.py": "e62baa7bb5008e142e10c14d355cf915c78276f5d68bbbf5d667d71a645fb1cc",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/results/live-10epoch-tcg/epoch-metrics.json": "3a4a86573944d61a3a012add45c857b02afa2cb9d0922339451e12ac6d89f610",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/results/live-10epoch-tcg/comparison.json": "be1c4732d3fab185dc407581460c022945d0d23556f15723f2fb4b29172621a6",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/results/live-10epoch-tcg/validation.json": "0fed178a45be9cdfabdaa8ddcd4e9fe5aa6e77bc0906999ca90c045abe2db069",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/trace-cache-simulator/results/live-10epoch-tcg/classification.json": "efc45ca41669b76d4b45c0e80a1f2133f31e5b76fded86f4cc33b98839ece40e",
+  "/Users/chaithatvanasrisawasd/Documents/cornell/cs5470/group-project/terminal-bench-traces/runs/tb1-full-rl-62763058/events-152367.jsonl": "dabc020a2b415fa05759894818223b3bf08c2dfc9e5e3636068816a14ff30690"
+}

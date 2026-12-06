@@ -1,0 +1,10 @@
+{
+  "component_sums": true,
+  "removal_separated": true,
+  "no_cache_control": true,
+  "policy_decisions_unchanged": true,
+  "all_counts_and_budgets": true,
+  "original_work_unchanged": true,
+  "epoch_validation": "40 prefix replays matched full-run decisions; epoch work sums match full-run totals.",
+  "tests_passed": 42
+}

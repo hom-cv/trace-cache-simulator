@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+tvcache-engine/target/
+results/*
+!results/live-10epoch-lifecycle/
+!results/live-10epoch-tcg/

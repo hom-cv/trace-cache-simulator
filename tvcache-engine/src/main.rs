@@ -1,0 +1,252 @@
+#![allow(dead_code)]
+// Compile the project's actual graph, accounting, reference and fork-EMA code.
+#[path = "../../vendor/tvcache-rust/src/tcg/mod.rs"] mod tcg;
+#[path = "../../vendor/tvcache-rust/src/tvcache.rs"] mod tvcache;
+#[path = "../../vendor/tvcache-rust/src/types.rs"] mod types;
+#[path = "../../vendor/tvcache-rust/src/utils.rs"] mod utils;
+use std::collections::BTreeMap;
+use std::io::{self, BufRead, Write};
+use serde_json::{json, Value};
+use tcg::{Node, ToolCallGraph};
+
+#[derive(Default)]
+struct Engine {
+    graphs: BTreeMap<String, ToolCallGraph>,
+    // Node admission/access sequence; actual Node holds exact-hit/LPM counters.
+    touched: BTreeMap<(String, Vec<String>), u64>,
+    clock: u64,
+    snapshot_bytes: BTreeMap<String,u64>,
+    restore_ms: BTreeMap<String,f64>,
+    tcg_policy: bool,
+    sketch: Vec<u16>,
+    requests: u64,
+
+}
+fn path(v: &Value) -> Vec<String> {
+    v["path"].as_array().unwrap().iter().map(|x|x.as_str().unwrap().to_string()).collect()
+}
+fn node_at<'a>(root: &'a mut Node, path: &[String]) -> Option<&'a mut Node> {
+    let mut node=root;
+    for p in path { node=node.children.get_mut(p)?; }
+    Some(node)
+}
+fn collect(node: &Node, prefix: &mut Vec<String>, out: &mut Vec<Vec<String>>) {
+    let mut keys:Vec<_>=node.children.keys().collect(); keys.sort();
+    for key in keys {prefix.push(key.clone());out.push(prefix.clone());collect(&node.children[key],prefix,out);prefix.pop();}
+}
+fn stats(node: &Node) -> (u32,u32,u64,Vec<String>,u64) {
+    node.walk_subtcg((0,0,0,vec![],0), &mut |(n,s,b,mut ids,h),x| {
+        if let Some(id)=&x.sandbox_id {ids.push(id.clone());}
+        (n+1,s+u32::from(x.sandbox_id.is_some()),b+x.size_in_bytes as u64,ids,h+x.number_of_cache_hits+x.number_of_lpm_hits)
+    })
+}
+impl Engine {
+    // Fixed deterministic FNV hashes: no future requests or task-specific rules.
+    fn sketch_indexes(task:&str,p:&[String])->[usize;4] {
+        let key=serde_json::to_vec(&(task,p)).unwrap();
+        std::array::from_fn(|row| {
+            let mut h=14695981039346656037u64 ^ (row as u64).wrapping_mul(0x9e3779b97f4a7c15);
+            for b in &key {h=(h ^ *b as u64).wrapping_mul(1099511628211);}
+            row*256+(h as usize & 255)
+        })
+    }
+    fn frequency(&self,task:&str,p:&[String])->u16 {
+        if self.sketch.is_empty(){return 0;}
+        Self::sketch_indexes(task,p).iter().map(|i|self.sketch[*i]).min().unwrap()
+    }
+    fn observe(&mut self,task:&str,p:&[String]) {
+        if self.sketch.is_empty(){return;}
+        self.requests+=1;
+        if self.requests%1024==0 {for n in &mut self.sketch {*n/=2;}}
+        for i in Self::sketch_indexes(task,p) {self.sketch[i]=self.sketch[i].saturating_add(1);}
+    }
+
+    fn touch(&mut self,task:&str,p:&[String]) {self.clock+=1;self.touched.insert((task.to_string(),p.to_vec()),self.clock);}
+    // Heuristic retained utility: exact results plus prefix reconstruction
+    // avoided by reusable snapshots. LPM counters are historical lookup events,
+    // not necessarily actual restores. Restore costs are calibrated inputs.
+    fn tcg_benefit(&self,node:&Node,prefix_ms:f64)->f64 {
+        let prefix_ms=prefix_ms+node.runtime as f64;
+        let mut benefit=(1.0+node.number_of_cache_hits as f64)*node.runtime as f64;
+        if let Some(id)=&node.sandbox_id {
+            if let Some(restore)=self.restore_ms.get(id) {
+                benefit+=(1.0+node.number_of_lpm_hits as f64)*(prefix_ms-restore).max(0.0);
+            }
+        }
+        let mut keys:Vec<_>=node.children.keys().collect();keys.sort();
+        for key in keys {benefit+=self.tcg_benefit(&node.children[key],prefix_ms);}
+        benefit
+    }
+    fn metadata_bytes(&self)->u64 {(self.sketch.len()*2+self.restore_ms.len()*8) as u64}
+    fn snapshot_storage(&self)->u64 { self.snapshot_bytes.values().sum() }
+    fn total(&self,unit:&str)->u64 {
+        let graph:u64=self.graphs.values().map(|g|if unit=="entries" {g.number_of_nodes as u64} else {g.size_in_bytes}).sum();
+        graph+if unit=="bytes" {self.snapshot_storage()+self.metadata_bytes()} else {0}
+    }
+    fn drain(&mut self)->usize {
+        let mut n=0;for g in self.graphs.values_mut() {for id in g.drain_reclaimable_sandboxes() {self.snapshot_bytes.remove(&id);self.restore_ms.remove(&id);n+=1;}}n
+    }
+    fn evict(&mut self, capacity:u64,unit:&str,policy:&str)->Value {
+        assert!(["LRU","LFU","COST","SIZE","DENSITY","PROBATION","EXACT","SKETCH","TCG"].contains(&policy),"unknown policy");
+        let mut nodes=0;let mut bytes=0;let mut subtrees=0;let mut marked=0;let mut deleted=0;
+        while self.total(unit)>capacity {
+            let mut candidates=vec![];
+            for (task,g) in &self.graphs {
+                let mut paths=vec![];collect(&g.root,&mut vec![],&mut paths);
+                for p in paths {
+                    let mut node=&g.root;let mut prefix_ms=0.0;for key in &p {prefix_ms+=node.runtime as f64;node=&node.children[key];}
+                    let (node_count,_,graph_bytes,ids,hits)=stats(node);
+                    let exact=node.walk_subtcg(0u64,&mut |v,n|v+n.number_of_cache_hits);
+                    let charged=graph_bytes+ids.iter().filter(|id|self.restore_ms.contains_key(*id)).count() as u64*8+ids.iter().map(|id|self.snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
+                    let benefit=node.walk_subtcg(0.0,&mut |v,n|v+(1.0+n.number_of_cache_hits as f64)*n.runtime as f64);
+                    let recent=self.touched.iter().filter(|((t,q),_)|t==task && q.starts_with(&p)).map(|(_,v)|*v).max().unwrap_or(0);
+                    // LFU = subtree aggregate exact/LPM hits; LRU breaks ties.
+                    let score=match policy {
+                        "LFU"=>hits as f64,"LRU"=>recent as f64,
+                        "COST"=>benefit/charged.max(1) as f64,
+                        "TCG"=>self.tcg_benefit(node,prefix_ms)/charged.max(1) as f64,
+                        "SIZE"=>-(charged as f64),
+                        "DENSITY"=>hits as f64 / if unit=="entries" {node_count.max(1) as f64} else {charged.max(1) as f64},
+                        "PROBATION"=>if exact>0 {1.0} else {0.0},
+                        "EXACT"=>exact as f64,
+                        "SKETCH"=>self.frequency(task,&p) as f64,_=>unreachable!()
+                    };
+                    candidates.push((score,recent,task.clone(),p));
+                }
+            }
+            candidates.sort_by(|a,b|a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)).then(a.3.cmp(&b.3)));
+            let Some((_,_,task,p))=candidates.into_iter().next() else {break};
+            let g=self.graphs.get_mut(&task).unwrap();
+            let parent=node_at(&mut g.root,&p[..p.len()-1]).unwrap();
+            let removed=parent.children.remove(p.last().unwrap()).unwrap();
+            let (n,s,b,ids,_)=stats(&removed);
+            g.number_of_nodes-=n;g.number_of_sandboxes-=s;g.size_in_bytes-=b;
+            g.add_reclaimable_sandboxes(&ids); // referenced snapshots remain pending drain
+            self.touched.retain(|(t,q),_|t!=&task || !q.starts_with(&p));
+            nodes+=n;bytes+=b;marked+=s;subtrees+=1;
+            deleted+=self.drain();
+        }
+        deleted+=self.drain();
+        let deferred:usize=self.graphs.values().map(|g|g.reclaimable_sandboxes.len()).sum();
+        json!({"nodes":nodes,"bytes":bytes,"subtrees":subtrees,"snapshots_marked":marked,"snapshots_deleted":deleted,"snapshots_deferred":deferred,"resident":self.total(unit)})
+    }
+    fn command(&mut self,v:Value)->Value {
+        let op=v["op"].as_str().unwrap();
+        let task=v["task"].as_str().unwrap_or("").to_string();
+        match op {
+            "reset"=>{*self=Self::default();self.tcg_policy=v["policy"]=="TCG";if v["policy"]=="SKETCH" {self.sketch=vec![0;1024];} json!({"ok":true})},
+            "find"=>{
+                let p=path(&v);self.observe(&task,&p);let g=self.graphs.entry(task.clone()).or_default();
+                let (value,(sp,sid))=g.find(p.clone());
+                if let Some(id)=&sid {g.increment_sandbox_reference(id);}
+                if value.is_some() {self.touch(&task,&p)}
+                if let Some(q)=&sp {self.touch(&task,q)}
+                json!({"hit":value.is_some(),"sandbox_path":sp,"sandbox_id":sid})
+            },
+            "insert"=>{
+                let p=path(&v);let g=self.graphs.entry(task.clone()).or_default();
+                let sid=v["sandbox_id"].as_str().map(str::to_string);
+                let value=v["value"].as_str().map(str::to_string);
+                let result=g.insert(p.clone(),value,sid.clone(),v["runtime_ms"].as_u64().unwrap_or(0).min(u32::MAX as u64) as u32,None,false);
+                if result.1 {if let Some(id)=sid {if self.tcg_policy {if let Some(ms)=v["restore_ms"].as_f64() {assert!(ms.is_finite() && ms>=0.0);self.restore_ms.insert(id.clone(),ms);}}self.snapshot_bytes.insert(id,v["snapshot_bytes"].as_u64().unwrap_or(0));}}
+                if result.0 {self.touch(&task,&p);}
+                json!({"inserted":result.0,"snapshot_inserted":result.1})
+            },
+            "unref"=>{let g=self.graphs.entry(task).or_default();let remaining=g.decrement_sandbox_reference(v["sandbox_id"].as_str().unwrap());let deleted=self.drain();json!({"remaining":remaining,"deleted":deleted})},
+            "fork"=>{let g=self.graphs.entry(task).or_default();json!({"ema_ms":g.record_fork_cost(v["ms"].as_u64().unwrap().max(1) as u32)})},
+            "evict"=>self.evict(v["capacity"].as_u64().unwrap(),v["unit"].as_str().unwrap(),v["policy"].as_str().unwrap()),
+            "stats"=>json!({"nodes":self.total("entries"),"bytes":self.total("bytes"),"snapshot_bytes":self.snapshot_storage(),"graph_bytes":self.total("bytes")-self.snapshot_storage()-self.metadata_bytes(),"policy_metadata_bytes":self.metadata_bytes(),"snapshots":self.graphs.values().map(|g|g.number_of_sandboxes).sum::<u32>()}),
+            _=>panic!("unknown operation")
+        }
+    }
+}
+fn main(){
+    let mut engine=Engine::default();let stdin=io::stdin();let mut stdout=io::BufWriter::new(io::stdout());
+    for line in stdin.lock().lines(){let line=line.unwrap();let request:Value=serde_json::from_str(&line).unwrap();let result=engine.command(request);writeln!(stdout,"{}",result).unwrap();stdout.flush().unwrap();}
+}
+#[cfg(test)] mod tests {
+    use super::*;
+    fn insert(e:&mut Engine,p:Vec<&str>,sid:Option<&str>){e.command(json!({"op":"insert","task":"t","path":p,"value":"v","sandbox_id":sid}));}
+    fn value_insert(e:&mut Engine,key:&str,value:&str,cost:u64,snapshot:Option<&str>,bytes:u64){
+        e.command(json!({"op":"insert","task":"t","path":[key],"value":value,"runtime_ms":cost,"sandbox_id":snapshot,"snapshot_bytes":bytes}));
+    }
+    #[test] fn tcg_values_ancestor_work_and_subtracts_restore_cost() {
+        let mut e=Engine::default();e.command(json!({"op":"reset","policy":"TCG"}));
+        value_insert(&mut e,"a","v",1000,None,0);
+        e.command(json!({"op":"insert","task":"t","path":["a","b"],"value":"v","runtime_ms":10,"sandbox_id":"s","snapshot_bytes":100,"restore_ms":100.0}));
+        let n=&e.graphs["t"].root.children["a"].children["b"];
+        assert_eq!(e.tcg_benefit(n,1000.0),920.0);
+        e.command(json!({"op":"find","task":"t","path":["a","b","missing"]}));
+        let n=&e.graphs["t"].root.children["a"].children["b"];
+        assert!(e.tcg_benefit(n,1000.0)>920.0);
+        e.restore_ms.insert("s".into(),2000.0);
+        let n=&e.graphs["t"].root.children["a"].children["b"];
+        assert_eq!(e.tcg_benefit(n,1000.0),10.0);
+        e.restore_ms.clear();assert_eq!(e.tcg_benefit(&e.graphs["t"].root.children["a"].children["b"],1000.0),10.0);
+    }
+    #[test] fn tcg_retains_useful_snapshot_and_accounts_leased_metadata() {
+        let mut e=Engine::default();e.command(json!({"op":"reset","policy":"TCG"}));
+        for (key,restore) in [("a",1.0),("b",2000.0)] {
+            e.command(json!({"op":"insert","task":"t","path":[key],"value":"v","runtime_ms":1000,"sandbox_id":key,"snapshot_bytes":100,"restore_ms":restore}));
+        }
+        e.evict(1,"entries","TCG");assert!(e.graphs["t"].root.children.contains_key("a"));
+        assert_eq!(e.metadata_bytes(),8);
+        e.command(json!({"op":"find","task":"t","path":["a","missing"]}));
+        e.evict(0,"bytes","TCG");assert_eq!(e.total("bytes"),108);
+        e.command(json!({"op":"unref","task":"t","sandbox_id":"a"}));
+        assert_eq!(e.total("bytes"),0);assert!(e.restore_ms.is_empty());
+    }
+    #[test] fn sketch_keeps_miss_history_after_eviction_and_reset_clears_it(){
+        let mut e=Engine::default();e.command(json!({"op":"reset","policy":"SKETCH"}));
+        for _ in 0..3 {e.command(json!({"op":"find","task":"t","path":["a"]}));}
+        insert(&mut e,vec!["a"],None);e.evict(0,"entries","SKETCH");
+        assert_eq!(e.frequency("t",&["a".into()]),3);
+        insert(&mut e,vec!["a"],None);insert(&mut e,vec!["b"],None);
+        e.evict(1,"entries","SKETCH");assert!(e.graphs["t"].root.children.contains_key("a"));
+        assert_eq!(e.command(json!({"op":"stats"}))["policy_metadata_bytes"],2048);
+        e.command(json!({"op":"reset","policy":"SKETCH"}));assert_eq!(e.frequency("t",&["a".into()]),0);
+    }
+    #[test] fn sketch_ages_and_metadata_is_charged(){
+        let mut e=Engine::default();e.command(json!({"op":"reset","policy":"SKETCH"}));
+        for _ in 0..1024 {e.observe("t",&["a".into()]);}
+        assert_eq!(e.frequency("t",&["a".into()]),512);
+        insert(&mut e,vec!["a"],None);assert!(e.total("bytes")>2048);
+        e.evict(2048,"bytes","SKETCH");assert_eq!(e.total("bytes"),2048);
+    }
+    #[test] fn cost_prefers_expensive_result_at_equal_size(){
+        let mut e=Engine::default();value_insert(&mut e,"a","v",1000,None,0);value_insert(&mut e,"b","v",1,None,0);
+        e.evict(1,"entries","COST");assert!(e.graphs["t"].root.children.contains_key("a"));
+    }
+    #[test] fn cost_uses_past_hits_and_bytes(){
+        let mut e=Engine::default();value_insert(&mut e,"a","v",10,None,0);value_insert(&mut e,"b","v",20,None,0);
+        for _ in 0..3 {e.command(json!({"op":"find","task":"t","path":["a"]}));}
+        e.evict(1,"entries","COST");assert!(e.graphs["t"].root.children.contains_key("a"));
+        let mut e=Engine::default();value_insert(&mut e,"a",&"x".repeat(1000),100,None,0);value_insert(&mut e,"b","v",100,None,0);
+        e.evict(1,"entries","COST");assert!(e.graphs["t"].root.children.contains_key("b"));
+    }
+    #[test] fn size_evicts_largest_subtree(){
+        let mut e=Engine::default();value_insert(&mut e,"a",&"x".repeat(1000),1,None,0);value_insert(&mut e,"b","v",1,None,0);
+        e.evict(1,"entries","SIZE");assert!(e.graphs["t"].root.children.contains_key("b"));
+    }
+    #[test] fn snapshot_storage_is_charged_until_lease_release(){
+        let mut e=Engine::default();value_insert(&mut e,"a","v",1,Some("s"),1000);
+        assert!(e.total("bytes")>=1000);
+        e.command(json!({"op":"find","task":"t","path":["a","b"]}));
+        e.evict(0,"bytes","SIZE");assert_eq!(e.total("bytes"),1000);
+        e.command(json!({"op":"unref","task":"t","sandbox_id":"s"}));assert_eq!(e.total("bytes"),0);
+    }
+    #[test] fn actual_insert_requires_parent(){let mut e=Engine::default();let r=e.command(json!({"op":"insert","task":"t","path":["a","b"],"value":"v"}));assert_eq!(r["inserted"],false);}
+    #[test] fn ancestor_and_reference_survive_graph_eviction(){
+        let mut e=Engine::default();insert(&mut e,vec!["a"],Some("snap"));
+        let r=e.command(json!({"op":"find","task":"t","path":["a","b"]}));assert_eq!(r["hit"],false);assert_eq!(r["sandbox_id"],"snap");
+        let r=e.evict(0,"entries","LRU");assert_eq!(r["snapshots_deferred"],1);assert_eq!(r["snapshots_deleted"],0);
+        let r=e.command(json!({"op":"unref","task":"t","sandbox_id":"snap"}));assert_eq!(r["deleted"],1);
+    }
+    #[test] fn eviction_removes_whole_subtree(){let mut e=Engine::default();insert(&mut e,vec!["a"],None);insert(&mut e,vec!["a","b"],None);let r=e.evict(1,"entries","LRU");assert_eq!(r["nodes"],2);}
+    #[test] fn lru_lfu_differ(){
+        for policy in ["LRU","LFU"] {let mut e=Engine::default();insert(&mut e,vec!["a"],None);
+            for _ in 0..3 {e.command(json!({"op":"find","task":"t","path":["a"]}));}
+            insert(&mut e,vec!["b"],None);insert(&mut e,vec!["c"],None);e.evict(2,"entries",policy);
+            let r=e.command(json!({"op":"find","task":"t","path":["a"]}));assert_eq!(r["hit"],policy=="LFU");}
+    }
+}

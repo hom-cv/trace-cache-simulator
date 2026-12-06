@@ -1,0 +1,21 @@
+{
+  "schema_version": 1,
+  "source_run": "tb1-full-rl-62763058",
+  "requests": 485,
+  "observed_hits": 184,
+  "unknown_execution_costs": 0,
+  "snapshots": 18,
+  "restores": 71,
+  "caveats": [
+    "This is an observed live-cache trace, not a simulator outcome.",
+    "execution_cost_ms is the latest preceding measurement for the exact stateful prefix, not the hit request latency; it is an estimate for a counterfactual re-execution.",
+    "Requests include training and evaluation; preserve phase labels or filter explicitly.",
+    "Snapshot archive bytes are measured; physical imported-image storage is unknown. Do not treat these as interchangeable.",
+    "Only admitted snapshots have measured creation costs. Missing candidate snapshot costs are unknown, not zero.",
+    "Command-prefix replay must preserve state dependencies and replay uncached ancestors or restore a retained ancestor; a result hit alone does not materialize state.",
+    "Measured costs include instrumentation and differ in scope; do not blindly add request wall time to its component costs.",
+    "Backend captures filesystem/env/fixed cwd, not process memory. Initial task fixtures and verifier contract must match.",
+    "Pipeline verifier checks the output report, not input-database immutability.",
+    "Two controlled-prefix tasks with collection-time eviction disabled; no natural-workload generalization."
+  ]
+}
