@@ -28,11 +28,10 @@ h,l=axs.flat[0].get_legend_handles_labels();fig.legend(h,l,loc='upper center',bb
 fig.text(.08,.035,('Fresh startup and fixtures included. Deferred container/image removal excluded here; measured and reported separately.\n' if life else '')+'Points are tested budgets; connecting lines do not measure the intervals. The 16 KiB result ties 0.125 / 0.25 GiB and is omitted here.\nZero capacity disables caching and is shown as the no-cache reference. Tiny nonzero caches still pay snapshot admission costs.\nBudget charges graph + archive bytes, not RAM. Same 18 observed snapshot candidates; two conflicting-output prefixes excluded.\nModeled work includes execution, snapshots and calibrated lifecycle where supplied; it is not elapsed RL training time.',fontsize=10,color='#475569')
 for ext in ('png','pdf','svg'):fig.savefig(d/f'budget-trends.{ext}',dpi=170,bbox_inches='tight')
 plt.close(fig)
-fig,axs=plt.subplots(2,2,figsize=(13,8));fig.subplots_adjust(top=.82,bottom=.16,hspace=.35,wspace=.22)
-fig.suptitle('Where the budget-dependent work comes from',fontsize=21,fontweight='bold',y=.98)
-fig.text(.5,.92,'Same cost components as the epoch charts, compared at four cache budgets',ha='center')
-components=[('tool_execution_ms','Execution + ancestor replay','#5f7f9c'),('snapshot_creation_ms','Snapshot creation','#dda052'),('snapshot_restore_ms','Snapshot restore','#51a49a')]
-if life:components += [('fresh_start_ms','Fresh startup','#b184b9'),('fixture_setup_ms','Fixtures','#bd6d70')]
+fig,axs=plt.subplots(2,2,figsize=(13,8));fig.subplots_adjust(top=.85,bottom=.16,hspace=.35,wspace=.22)
+fig.suptitle('Cost breakdown at four cache budgets',fontsize=21,fontweight='bold',y=.97)
+components=[('tool_execution_ms','Execution','#5f7f9c'),('snapshot_creation_ms','Snapshot Creation','#dda052'),('snapshot_restore_ms','Snapshot Restore','#51a49a')]
+if life:components += [('fresh_start_ms','Fresh Startup','#b184b9'),('fixture_setup_ms','Fixtures','#bd6d70')]
 max_total=max(s[work_field]/1000 for s in r['summaries'] if s['capacity'] in [2**29,3*2**28,2**30,2**31])
 for ax,c in zip(axs.flat,[2**29,3*2**28,2**30,2**31]):
  bottom=np.zeros(len(ps))
@@ -40,7 +39,7 @@ for ax,c in zip(axs.flat,[2**29,3*2**28,2**30,2**31]):
   v=np.array([row(p,c)['service_work'][key]/1000 for p in ps]);ax.bar(range(len(ps)),v,bottom=bottom,label=label,color=color);bottom+=v
  for i,y in enumerate(bottom):ax.text(i,y+22,f'{y:.0f}',ha='center',fontsize=9)
  ax.axhline(baseline,color='#444',ls='--',lw=1);ax.set(title=f'{c/2**30:g} GiB',xticks=range(len(ps)),xticklabels=[names[p] for p in ps],ylabel='Modeled seconds',ylim=(0,max_total*1.14));ax.tick_params(axis='x',labelsize=10);ax.grid(axis='y',alpha=.18);ax.set_axisbelow(True)
-h,l=axs.flat[0].get_legend_handles_labels();fig.legend(h,l,loc='upper center',bbox_to_anchor=(.5,.89),ncol=4 if life else 3,frameon=False,fontsize=8)
+h,l=axs.flat[0].get_legend_handles_labels();fig.legend(h,l,loc='upper center',bbox_to_anchor=(.5,.91),ncol=len(components),frameon=False,fontsize=8)
 fig.text(.08,.045,f'Dashed line: no-cache work reference ({baseline:.0f} s). All panels use the same vertical scale.\nSnapshot creation includes re-creation after eviction. Fixed observed admission; not a comparison of admission policies.\nFull tested sweep and conservative replay assumptions are in comparison.json and README.md.',fontsize=10,color='#475569')
 for ext in ('png','pdf','svg'):fig.savefig(d/f'budget-costs.{ext}',dpi=170,bbox_inches='tight')
 plt.close(fig)
