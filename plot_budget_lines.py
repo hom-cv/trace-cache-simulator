@@ -31,7 +31,7 @@ plt.close(fig)
 fig,axs=plt.subplots(2,2,figsize=(13,8));fig.subplots_adjust(top=.85,bottom=.16,hspace=.35,wspace=.22)
 fig.suptitle('Cost breakdown at four cache budgets',fontsize=21,fontweight='bold',y=.97)
 components=[('tool_execution_ms','Execution','#5f7f9c'),('snapshot_creation_ms','Snapshot Creation','#dda052'),('snapshot_restore_ms','Snapshot Restore','#51a49a')]
-if life:components += [('fresh_start_ms','Fresh Startup','#b184b9'),('fixture_setup_ms','Fixtures','#bd6d70')]
+if life:components += [('fresh_start_ms','Fresh Startup','#b184b9'),('fixture_setup_ms','File Setup','#bd6d70')]
 max_total=max(s[work_field]/1000 for s in r['summaries'] if s['capacity'] in [2**29,3*2**28,2**30,2**31])
 for ax,c in zip(axs.flat,[2**29,3*2**28,2**30,2**31]):
  bottom=np.zeros(len(ps))
