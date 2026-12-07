@@ -14,11 +14,11 @@ colors={'LRU':'#2474b5','LFU':'#e7902a','COST':'#28844b','SIZE':'#9662b0','TCG':
 styles={'LRU':('-','o'),'LFU':('--','s'),'COST':(':','D'),'SIZE':('-.','^'),'TCG':('-.','X')}
 def vals(p,k):return np.array([next(x[k] for x in r['rows'] if x['policy']==p and x['epoch']==e) for e in es])
 plt.rcParams.update({'font.size':11,'axes.spines.top':False,'axes.spines.right':False})
-sets=[('epoch-trends','Cache policy performance across RL epochs',[
+sets=[('epoch-trends','Cache policy performance',[
  ('hit_rate',100,False,'Result hit rate','Percent of requests'),
  ('hits',1,True,'Cumulative result hits','Hits'),
- ('modeled_work_excluding_removal_ms' if life else 'modeled_service_work_ms',.001,False,'Work per epoch · deferred removal excluded' if life else 'Work within each epoch · lower is better','Modeled seconds'),
- ('modeled_work_excluding_removal_ms' if life else 'modeled_service_work_ms',.001,True,'Cumulative work · deferred removal excluded' if life else 'Cumulative work · lower is better','Modeled seconds')]),
+ ('modeled_work_excluding_removal_ms' if life else 'modeled_service_work_ms',.001,False,'Work per epoch','Modeled seconds'),
+ ('modeled_work_excluding_removal_ms' if life else 'modeled_service_work_ms',.001,True,'Cumulative work','Modeled seconds')]),
  ('epoch-costs','What drives the work difference?',[
  ('tool_execution_ms',.001,False,'Tool execution, including ancestor replay','Modeled seconds'),
  ('snapshot_creation_ms',.001,False,'Snapshot creation and re-creation','Modeled seconds'),
@@ -33,7 +33,10 @@ if life:sets.append(('epoch-lifecycle','Measured lifecycle costs applied across 
 for filename,title,panels in sets:
  fig,axs=plt.subplots(2,2,figsize=(14,9));fig.subplots_adjust(top=.81,bottom=.22,hspace=.40,wspace=.25)
  fig.suptitle(title,fontsize=22,fontweight='bold',y=.98)
- fig.text(.5,.925,f"{r['capacity']/2**30:g} GiB storage-proxy budget • cache persists • training + evaluation requests",ha='center')
+ if filename=='epoch-trends':
+  fig.text(.5,.925,f"{r['capacity']/2**30:g} GiB budget, {len(es)} epochs",ha='center')
+ else:
+  fig.text(.5,.925,f"{r['capacity']/2**30:g} GiB storage-proxy budget • cache persists • training + evaluation requests",ha='center')
  for ax,(key,scale,cum,title,unit) in zip(axs.flat,panels):
   for pol in ps:
    y=(vals('LRU','modeled_work_excluding_removal_ms' if life else 'modeled_service_work_ms')-vals(pol,'modeled_work_excluding_removal_ms' if life else 'modeled_service_work_ms')) if key=='savings' else vals(pol,key)
@@ -45,7 +48,10 @@ for filename,title,panels in sets:
   else:ax.set_ylim(bottom=0)
   if unit in ('Count','Nodes','Hits'):ax.yaxis.set_major_locator(MaxNLocator(integer=True))
  handles,labels=axs.flat[0].get_legend_handles_labels();fig.legend(handles,labels,loc='upper center',bbox_to_anchor=(.5,.89),ncol=len(ps),frameon=False)
- fig.text(.08,.035,('Primary work excludes deferred teardown/deletion; startup and fixtures included. Lifecycle panels report removal separately.\n' if life else '')+'485 requests; 18 observed snapshot candidates. Same costs and eligibility for every policy; immediate subtree eviction.\nExecution and snapshot costs included; lifecycle costs added when calibrated. Archive bytes proxy storage, not RAM.\nTwo prefixes with conflicting recorded outputs are excluded throughout; these replay counts differ from live counts.\nFixed-trace estimates, not elapsed RL speedups. Markers show epoch measurements; overlapping lines indicate ties.',fontsize=10,color='#475569')
+ if filename=='epoch-trends':
+  fig.text(.08,.035,'Fixed-trace estimate, not elapsed training time.',fontsize=10,color='#475569')
+ else:
+  fig.text(.08,.035,('Primary work excludes deferred teardown/deletion; startup and fixtures included. Lifecycle panels report removal separately.\n' if life else '')+'485 requests; 18 observed snapshot candidates. Same costs and eligibility for every policy; immediate subtree eviction.\nExecution and snapshot costs included; lifecycle costs added when calibrated. Archive bytes proxy storage, not RAM.\nTwo prefixes with conflicting recorded outputs are excluded throughout; these replay counts differ from live counts.\nFixed-trace estimates, not elapsed RL speedups. Markers show epoch measurements; overlapping lines indicate ties.',fontsize=10,color='#475569')
  for ext in ('png','pdf','svg'):fig.savefig(d/f'{filename}.{ext}',dpi=170,bbox_inches='tight')
  plt.close(fig)
 print('Created epoch-trends, epoch-costs and epoch-sandboxes (PNG/PDF/SVG)')
