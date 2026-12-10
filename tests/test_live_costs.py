@@ -29,7 +29,13 @@ class LiveCostTests(unittest.TestCase):
   s,_=replay(self.engine,rows,'SIZE',0,live_profile=profile)
   self.assertEqual(s['modeled_service_work_ms'],23)
   self.assertEqual(s['snapshot_operation_cost_ms'],0)
-  for policy in ['LRU','LFU','COST','SIZE']:
+  self.assertEqual(s['final_graph']['bytes'],0)
+  for policy in ['LRU','LFU']:
+   with self.assertRaises(ValueError):
+    replay(self.engine,rows,policy,500,unit='bytes',interval_ms=0,live_profile=profile)
+   s,_=replay(self.engine,rows,policy,2548,unit='bytes',interval_ms=0,live_profile=profile)
+   self.assertLessEqual(s['final_graph']['bytes'],2548)
+  for policy in ['COST','SIZE']:
    s,_=replay(self.engine,rows,policy,500,unit='bytes',interval_ms=0,live_profile=profile)
    self.assertLessEqual(s['final_graph']['bytes'],500)
  def test_epoch_prefix_uses_same_full_trace_conflict_mask(self):
@@ -61,7 +67,7 @@ class LiveCostTests(unittest.TestCase):
   off,_=replay(self.engine,rows,'LRU',0,live_profile=profile,lifecycle_costs=life)
   self.assertEqual(off['modeled_service_work_ms'],43)
   self.assertEqual(off['modeled_service_work_saved_ms'],0)
-  small,_=replay(self.engine,rows,'LRU',500,unit='bytes',interval_ms=0,live_profile=profile,lifecycle_costs=life)
+  small,_=replay(self.engine,rows,'LRU',2548,unit='bytes',interval_ms=0,live_profile=profile,lifecycle_costs=life)
   self.assertEqual(small['service_work']['snapshot_deletion_ms'],small['counters']['snapshot_creations']*6)
  def test_invalid_lifecycle_costs_rejected(self):
   rows,profile=self.scenario()

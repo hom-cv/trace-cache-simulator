@@ -1,0 +1,2 @@
+- name: terminal_full_rl
+  _target_: tb1_verl_agent.TerminalAgent

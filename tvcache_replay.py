@@ -54,9 +54,9 @@ def prepare(source,phase,read_only=False):
 
 
 def replay(engine,records,policy,capacity,unit='entries',fork_ms=None,interval_ms=5000,snapshot_costs=None,live_profile=None,conflict_records=None,lifecycle_costs=None):
-    if policy=='SKETCH' and unit=='bytes' and 0<capacity<2048:
-        raise ValueError('SKETCH requires at least 2048 bytes for its frequency counters')
-    engine.send('reset',policy=policy if capacity else 'LRU')
+    if policy in ('SKETCH','LRU','LFU') and unit=='bytes' and 0<capacity<2048:
+        raise ValueError(f'{policy} requires at least 2048 bytes for its frequency counters')
+    engine.send('reset',policy=policy if capacity else 'NONE')
     if snapshot_costs is not None:
         missing={r['call'].task for r in records}-set(snapshot_costs['tasks'])
         if missing:raise ValueError(f'Missing CPU calibration tasks: {sorted(missing)}')

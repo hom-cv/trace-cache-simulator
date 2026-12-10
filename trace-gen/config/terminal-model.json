@@ -1,0 +1,7 @@
+{
+  "repo_id": "Qwen/Qwen3-4B-Instruct-2507",
+  "revision": "cdbee75f17c01a7cc42f958dc650907174af0554",
+  "local_path": "/pscratch/sd/c/cv272/terminal-bench-traces/models/Qwen3-4B-Instruct-2507",
+  "training": "full-weight RL; no LoRA",
+  "scope": "Terminal-Bench; SQL configuration unchanged"
+}

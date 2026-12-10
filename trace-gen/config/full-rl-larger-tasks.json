@@ -1,0 +1,7 @@
+[
+  "fix-permissions",
+  "recover-obfuscated-files",
+  "cancel-async-tasks",
+  "parallelize-compute-squares",
+  "largest-eigenval"
+]
