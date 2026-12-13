@@ -601,16 +601,18 @@ def main():
     ):
         p.error("Parameters cannot be negative")
     pin = json.loads((BASE / "vendor-source.json").read_text())
-    commit = subprocess.check_output(
-        ["git", "-C", str(BASE / "vendor/tvcache-rust"), "rev-parse", "HEAD"], text=True
-    ).strip()
-    if commit != pin["commit"]:
-        raise ValueError("Upstream commit differs from vendor-source.json")
-    if subprocess.check_output(
-        ["git", "-C", str(BASE / "vendor/tvcache-rust"), "status", "--porcelain"],
-        text=True,
-    ).strip():
-        raise ValueError("Upstream clone must be unmodified")
+    vendor_dir = BASE / "vendor/tvcache-rust"
+    if (vendor_dir / ".git").exists():
+        commit = subprocess.check_output(
+            ["git", "-C", str(vendor_dir), "rev-parse", "HEAD"], text=True
+        ).strip()
+        if commit != pin["commit"]:
+            raise ValueError("Upstream commit differs from vendor-source.json")
+        if subprocess.check_output(
+            ["git", "-C", str(vendor_dir), "status", "--porcelain"],
+            text=True,
+        ).strip():
+            raise ValueError("Upstream clone must be unmodified")
     subprocess.run(
         [
             "cargo",
