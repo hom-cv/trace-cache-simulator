@@ -20,7 +20,6 @@ struct Engine {
     cost_policy: bool,
     sketch: Vec<u16>,
     requests: u64,
-
 }
 fn path(v: &Value) -> Vec<String> {
     v["path"].as_array().unwrap().iter().map(|x|x.as_str().unwrap().to_string()).collect()
@@ -62,22 +61,11 @@ impl Engine {
     }
 
     fn touch(&mut self,task:&str,p:&[String]) {self.clock+=1;self.touched.insert((task.to_string(),p.to_vec()),self.clock);}
-    // Purely structural score: no hit counts or runtime at all. Directly
-    // implements the original paper's own stated eviction heuristic
-    // ("depth of the node and the number of children... to avoid deleting
-    // [subtrees] that capture common prefixes") plus subtree recency.
-    // Replaces an earlier TCG formula that summed (1+hits)*runtime across
-    // the subtree -- that version never actually used depth or branching
-    // despite the name, which is why it always tied COST exactly. Higher
-    // score survives longer: bigger (shared-prefix) and shallower and
-    // more-recently-touched subtrees score higher. `descendants` is the
-    // WHOLE subtree's size (every node beneath the candidate, not just its
-    // direct children) -- the caller passes node_count-1 from the same
-    // stats() walk already used elsewhere in this loop, so a node with one
-    // deeply-branching child scores higher than one with a single
-    // childless child. A free function (not &self) so it's testable in
-    // isolation without
-    // constructing graph/clock state.
+    // Structural score, no hit counts or runtime: implements the original
+    // paper's eviction heuristic (favor more children, lower depth) plus
+    // subtree recency. `descendants` must be the whole subtree's size, not
+    // just direct children, or branching depth is undercounted. Free
+    // function so it's testable without constructing graph/clock state.
     fn tcg_score(recent:u64,descendants:usize,depth:usize)->f64 {
         recent as f64*(descendants as f64+1.0)/(depth as f64+1.0)
     }
@@ -90,10 +78,10 @@ impl Engine {
     fn drain(&mut self)->usize {
         let mut n=0;for g in self.graphs.values_mut() {for id in g.drain_reclaimable_sandboxes() {self.snapshot_bytes.remove(&id);self.restore_ms.remove(&id);n+=1;}}n
     }
-    // Shared by eviction scoring and admission's frontier/would-admit check
-    // so the two can never drift apart. See the longer comment at the COST
-    // call site in evict() for why path_runtime (not subtree runtime) is the
-    // rebuild-cost denominator for the snapshot discount.
+    // Shared by eviction scoring and admission so they can't drift apart.
+    // path_runtime (root-to-node replay cost, not subtree-below cost) is
+    // the rebuild-cost denominator for the snapshot discount -- see the
+    // comment at the COST call site in evict() for why.
     fn cost_score(graph_bytes:u64,ids:&[String],snapshot_bytes:&BTreeMap<String,u64>,restore_ms:&BTreeMap<String,f64>,path_runtime:f64,benefit:f64)->f64 {
         let snapshot_raw=ids.iter().map(|id|snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
         let restore_total=ids.iter().filter_map(|id|restore_ms.get(id)).sum::<f64>();
@@ -118,21 +106,10 @@ impl Engine {
         }
         if min_score.is_finite() {min_score} else {f64::NEG_INFINITY}
     }
-    // COST-only admission gate: reject a prospective snapshot when creating
-    // it would push the cache over capacity (not just when it's over
-    // capacity right now -- evict() already runs after every insert, so by
-    // the time the next candidate shows up the cache usually looks like it
-    // has "room" again, even though this very candidate would immediately
-    // blow back over budget) and it wouldn't even beat the weakest thing
-    // currently resident -- it would just get evicted again almost
-    // immediately, so paying to create it is pure waste. This is
-    // independent of the eviction-time discount above: that decides what
-    // survives once something exists; this decides whether it's worth
-    // bringing into existence at all under pressure.
     // Cost to replay every tool call from the root down to a brand-new
-    // (not-yet-inserted) candidate at path p, were it rebuilt from nothing --
-    // shared by every admission check below so they all agree on what
-    // "rebuild cost" means for something that doesn't exist in the graph yet.
+    // (not-yet-inserted) candidate at path p -- shared by every admission
+    // check below so they all agree on what "rebuild cost" means for
+    // something that doesn't exist in the graph yet.
     fn ancestor_path_runtime(&self,task:&str,p:&[String],runtime_ms:u32)->f64 {
         let mut path_runtime=0.0;
         if let Some(g)=self.graphs.get(task) {
@@ -141,6 +118,14 @@ impl Engine {
         }
         path_runtime+runtime_ms as f64
     }
+    // COST-only admission gate: reject a prospective snapshot when creating
+    // it would push the cache over capacity (checking current size alone
+    // isn't enough -- evict() already runs after every insert, so the
+    // cache usually looks like it has "room" again right before the next
+    // candidate arrives) and that candidate wouldn't beat the weakest
+    // thing currently resident. Independent of the eviction-time discount
+    // above: that decides what survives once something exists; this
+    // decides whether it's worth creating at all under pressure.
     fn would_admit_cost(&self,task:&str,p:&[String],runtime_ms:u32,snapshot_bytes:u64,restore_ms:Option<f64>,capacity:u64,unit:&str)->bool {
         let has_metadata=restore_ms.is_some();
         let added=if unit=="entries" {1} else {snapshot_bytes+if has_metadata{8}else{0}};
@@ -153,18 +138,12 @@ impl Engine {
         let charged=(snapshot_bytes as f64*discount) as u64+if has_metadata{8} else {0};
         benefit/(charged.max(1) as f64)>frontier
     }
-    // The original paper's stated admission rule, ported for LRU/LFU
-    // baselines: expected_future_uses * (rebuild_cost - restore_cost) >
-    // creation_cost. Unlike would_admit_cost above, this isn't conditioned
-    // on current capacity pressure -- it's a standalone "is creating this
-    // snapshot worth it at all" test, independent of what's resident.
-    // expected_future_uses comes from the same min-of-4 frequency sketch
-    // SKETCH's own eviction scoring already relies on (self.frequency);
-    // rebuild_cost is the root-to-candidate replay cost (ancestor_path_runtime)
-    // this snapshot would let you skip on a future hit. A restore cost that
-    // isn't known yet is treated as equal to rebuild cost (zero assumed
-    // savings), so an unmeasured candidate is never admitted by this rule --
-    // consistent with every other "unknown cost" fallback in this file.
+    // Original paper's admission rule, for LRU/LFU: expected_future_uses *
+    // (rebuild_cost - restore_cost) > creation_cost. Unconditional on
+    // capacity pressure, unlike would_admit_cost -- just "is this worth
+    // creating at all". expected_future_uses reuses SKETCH's frequency
+    // sketch; unknown restore cost is treated as zero savings, so an
+    // unmeasured candidate is never admitted.
     fn would_admit_baseline(&self,task:&str,p:&[String],runtime_ms:u32,create_ms:f64,restore_ms:Option<f64>)->bool {
         let expected_future_uses=self.frequency(task,p) as f64;
         let rebuild_cost=self.ancestor_path_runtime(task,p,runtime_ms);
@@ -187,14 +166,10 @@ impl Engine {
         }
         max_charged
     }
-    // SIZE-only admission gate, mirroring would_admit_cost's shape but
-    // using SIZE's own ranking instead of COST's: under capacity pressure,
-    // reject a candidate whose own bytes would already make it the biggest
-    // thing around -- it would just become the very next eviction target,
-    // so there's no point paying to create it. graph_bytes/metadata for the
-    // hypothetical node itself are approximated as negligible (the same
-    // approximation would_admit_cost already makes for a not-yet-inserted
-    // candidate), so this is driven almost entirely by snapshot_bytes.
+    // SIZE-only admission gate, mirroring would_admit_cost's shape with
+    // SIZE's own ranking: under capacity pressure, reject a candidate
+    // whose bytes would already make it the biggest thing around -- it
+    // would become the next eviction target immediately.
     fn would_admit_size(&self,snapshot_bytes:u64,restore_ms:Option<f64>,capacity:u64,unit:&str)->bool {
         let has_metadata=restore_ms.is_some();
         let added=if unit=="entries" {1} else {snapshot_bytes+if has_metadata{8}else{0}};
@@ -203,14 +178,10 @@ impl Engine {
         if frontier==0 {return true;}
         added<frontier
     }
-    // The weakest *structural* standing among everything resident --
-    // node_count/(depth+1), i.e. TCG's own score formula with the recency
-    // factor stripped out. Recency can't fairly gate a not-yet-existing
-    // candidate: it's always the most recently touched thing that exists at
-    // the moment of creation, so comparing raw recency against older
-    // residents would never reject anything. Structural value (branching
-    // and depth) is the only part that's actually comparable between
-    // something that already exists and something about to be created.
+    // Weakest *structural* standing among everything resident --
+    // node_count/(depth+1), TCG's score with recency stripped out. Recency
+    // can't fairly gate a not-yet-existing candidate (it's always the most
+    // recently touched thing that exists), so only structure is comparable.
     fn tcg_structural_frontier(&self)->f64 {
         let mut min_structural=f64::INFINITY;
         for g in self.graphs.values() {
@@ -252,27 +223,14 @@ impl Engine {
                     let charged=graph_bytes+ids.iter().filter(|id|self.restore_ms.contains_key(*id)).count() as u64*8+ids.iter().map(|id|self.snapshot_bytes.get(id).copied().unwrap_or(0)).sum::<u64>();
                     let benefit=node.walk_subtcg(0.0,&mut |v,n|v+(1.0+n.number_of_cache_hits as f64)*n.runtime as f64);
                     let recent=self.touched.iter().filter(|((t,q),_)|t==task && q.starts_with(&p)).map(|(_,v)|*v).max().unwrap_or(0);
-                    // COST-only: a snapshot is expensive to recreate but cheap
-                    // to restore once it exists, and every descendant reuses
-                    // it -- unlike a plain cached answer, which only pays off
-                    // for its own exact node. Charging snapshot bytes the
-                    // same as answer bytes means a large-but-cheap-to-restore
-                    // snapshot gets evicted just as readily as an equally
-                    // large answer that saves nothing by being kept. Instead
-                    // scale snapshot bytes down by restore_ms/rebuild_ms: the
-                    // rebuild cost is path_runtime, the cost to replay every
-                    // tool call from the root down to this node (what
-                    // restoring the snapshot actually avoids paying again) --
-                    // NOT the subtree below it, which can be tiny even when
-                    // the snapshot it anchors is large, since the snapshot
-                    // captures the whole ancestor chain's state, not just
-                    // what's beneath this node. A snapshot that restores in a
-                    // fraction of that replay time is charged a fraction of
-                    // its bytes, so it survives evictions that an equally
-                    // large but non-discounted answer would not. Unknown
-                    // restore cost (no restore_ms recorded) falls back to the
-                    // original full-byte charge -- no discount without
-                    // evidence it's warranted.
+                    // COST-only: a snapshot is expensive to recreate but
+                    // cheap to restore, and every descendant reuses it, so
+                    // cost_score discounts snapshot bytes by restore_ms /
+                    // path_runtime (root-to-node replay cost, not the
+                    // subtree below it -- a snapshot anchors the whole
+                    // ancestor chain's state, which can be large even when
+                    // the node's own subtree is tiny). Unknown restore cost
+                    // falls back to the full byte charge.
                     let score=match policy {
                         "LFU"=>hits as f64,"LRU"=>recent as f64,
                         "COST"=>Self::cost_score(graph_bytes,&ids,&self.snapshot_bytes,&self.restore_ms,path_runtime,benefit),
@@ -430,13 +388,9 @@ fn main(){
         assert!(e.graphs["t"].root.children["mid"].children.contains_key("deep"));
     }
     #[test] fn cost_charges_leased_restore_metadata_only_under_cost_policy() {
-        // restore_ms is only ever read by COST (cost_score/would_admit_cost)
-        // -- recording it under any other policy would charge every policy
-        // 8 extra metadata bytes per resident snapshot for data nothing
-        // reads, silently inflating their peak_resident_size versus a prior
-        // run. Gated the same way main once gated it to TCG alone (a stale
-        // leftover from before TCG's formula was rewritten to not use
-        // restore_ms at all), just naming the policy that actually needs it.
+        // restore_ms is only ever read by COST -- recording it under any
+        // other policy would silently charge 8 extra metadata bytes per
+        // resident snapshot for data nothing reads.
         let mut e=Engine::default();e.command(json!({"op":"reset","policy":"TCG"}));
         e.command(json!({"op":"insert","task":"t","path":["a"],"value":"v","runtime_ms":1000,"sandbox_id":"a","snapshot_bytes":100,"restore_ms":1.0}));
         assert_eq!(e.metadata_bytes(),0);assert!(e.restore_ms.is_empty());
